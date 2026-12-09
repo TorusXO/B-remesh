@@ -158,8 +158,8 @@ def edge_marks(mesh, split_normals, region_layers=()):
             | (np.sum((normals[right] - normals[next_loop[left]]) ** 2, axis=1) > 1e-8)
         )
         marked |= sharp
-    if not marked.any():
-        return None
+    # A painted border can be the only constraint on a smooth sculpt.
+    explicit_marks = marked.any()
     for name in region_layers:
         attr = mesh.attributes.get(name)
         if attr is None:
@@ -175,8 +175,14 @@ def edge_marks(mesh, split_normals, region_layers=()):
         np.maximum.at(hi,corners,labels)
         marked |= lo < hi
     ids = np.flatnonzero(marked)
-    return EdgeMarks(mesh,ids,{"use_seam":seam,"use_edge_sharp":sharp,"crease_edge":weights,
-                               "bevel_weight_edge":bevels,GUIDE:guides})
+    if not len(ids):
+        return None
+    return EdgeMarks(
+        mesh, ids,
+        {"use_seam": seam, "use_edge_sharp": sharp, "crease_edge": weights,
+         "bevel_weight_edge": bevels, GUIDE: guides},
+        region_layers=() if explicit_marks else tuple(region_layers),
+    )
 
 
 def indexed_topology(mesh, library, *, source=False):
@@ -213,7 +219,10 @@ def array_topology(library, vertex_count, edges, edge_uses, corner_edges, starts
 def _triangle_sheets(face_count, order, starts, counts):
     """Connected components using only edges with exactly two incident faces."""
     first = starts[counts == 2]
-    a, b = order[first] // 3, order[first + 1] // 3
+    return connected_faces(face_count, order[first] // 3, order[first + 1] // 3)
+
+
+def connected_faces(face_count, a, b):
     labels = np.arange(face_count, dtype=np.int32)
     while len(a):
         parent = np.arange(face_count, dtype=np.int32)
@@ -510,6 +519,58 @@ def multiple_handles(signature):
     return any(2 - euler - borders >= 4 for euler, borders in signature)
 
 
+def simplify_triangles(library, indices, xyz, budget, error):
+    reduce_surface = library.bremesh_simplify_surface
+    reduce_surface.argtypes = (
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_size_t, ctypes.c_float,
+    )
+    reduce_surface.restype = ctypes.c_size_t
+    count = reduce_surface(
+        indices.ctypes.data, indices.size, xyz.ctypes.data, len(xyz), 3 * budget, error
+    )
+    if not count:
+        raise ValueError("The surface could not be simplified.")
+    return indices.ravel()[:count].reshape(-1, 3)
+
+
+def simplify_region_borders(mesh, indices, xyz, marks, budget, library):
+    # Split vertex indices by region without moving their positions. The
+    # simplifier then collapses matching sides of a seam together. This lets
+    # dense painted curves lose redundant samples before fixing the cage.
+    layers = [
+        mesh_values(attr.data, "value", np.int32)
+        for name in marks.region_layers
+        if (attr := mesh.attributes.get(name)) is not None
+    ]
+    region_values, regions = np.unique(np.column_stack(layers), axis=0, return_inverse=True)
+    faces = mesh_values(mesh.loop_triangles, "polygon_index", np.int32)
+    corners = (regions[faces].astype(np.uint64)[:, None] << 32) | indices
+    wedges, split = np.unique(corners, return_inverse=True)
+    source = (wedges & 0xffffffff).astype(np.uint32)
+    tri = simplify_triangles(library, split.reshape(-1, 3).astype(np.uint32),
+                             xyz[source], budget, 0.001)
+    labels = wedges[tri[:, 0]] >> 32
+    if len(np.unique(labels)) != len(region_values):
+        raise ValueError("Simplification removed a painted region. Increase Quad Count.")
+    retained, compact = np.unique(source[tri], return_inverse=True)
+    points = xyz[retained]
+    compact = compact.reshape(-1, 3).astype(np.uint32)
+    edges, ids = planner.edge_table(compact)
+    lo = np.full(len(edges), labels.max(), labels.dtype)
+    hi = np.zeros(len(edges), labels.dtype)
+    np.minimum.at(lo, ids, labels[:, None])
+    np.maximum.at(hi, ids, labels[:, None])
+    pairs = edges[lo != hi]
+    if not len(pairs):
+        raise ValueError("Simplification removed the painted borders. Increase Quad Count.")
+    marks.pairs = pairs
+    marks.source_xyz = points[pairs]
+    marks.labels = np.arange(1, len(pairs) + 1, dtype=np.int32)
+    marks.channels = {}
+    return points, compact
+
+
 def simplify(mesh, budget, library, *, complex_budget=None, preserve_connectivity=False, marks=None, mirror_check=None):
     progress.report(0.16, f"Simplifying {triangle_count(mesh):,} input triangles for the solve")
     mesh.calc_loop_triangles()
@@ -535,31 +596,23 @@ def simplify(mesh, budget, library, *, complex_budget=None, preserve_connectivit
                 shells = indexed_shells
         if marks is not None:
             from .marked import separate_diagonals
-            xyz, indices, shells = separate_diagonals(mesh, xyz, indices, shells)
+            if (marks.region_layers and not hasattr(marks, "axis") and face_shells is None
+                    and len(marks.pairs) > budget // 2):
+                xyz, indices = simplify_region_borders(mesh, indices, xyz, marks, budget, library)
+            else:
+                xyz, indices, shells = separate_diagonals(mesh, xyz, indices, shells)
     if marks is not None or stitched or len(pins) or preserve_connectivity or multiple_handles(original_topology):
         proxy, reference = manifold_proxy(xyz, indices, budget, marks,
                                          None if any(b for _, b in original_topology) else mirror_check,
                                          pins, shells)
         return proxy, original_topology, face_shells, reference
-    reduce_surface = library.bremesh_simplify_surface
-    reduce_surface.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_size_t,
-        ctypes.c_float,
-    )
-    reduce_surface.restype = ctypes.c_size_t
-    count = reduce_surface(
-        indices.ctypes.data, indices.size, xyz.ctypes.data, len(xyz), 3 * budget, 0.002
-    )
-    if count == 0 or count > 6 * budget:
+    simplified = simplify_triangles(library, indices, xyz, budget, 0.002)
+    if len(simplified) > 2 * budget:
         raise ValueError(
             "The surface cannot reach the solver budget within the geometry error limit. "
             "Increase Quad Count for this mesh."
         )
-    vertices, remapped = np.unique(indices.ravel()[:count], return_inverse=True)
+    vertices, remapped = np.unique(simplified, return_inverse=True)
     proxy = bpy.data.meshes.new("B-remesh solver mesh")
     try:
         proxy.from_pydata(xyz[vertices].tolist(), [], remapped.reshape(-1, 3).tolist())
@@ -805,7 +858,8 @@ def remesh_surface(context, owner, mesh, options, target, engine):
                     copy_one_side=getattr(options, "mirror_one_side", False),
                 )
             if (
-                len(marks.pairs) > 4 * target
+                (axes or not marks.region_layers)
+                and len(marks.pairs) > 4 * target
                 and len(np.unique(marks.source_xyz.reshape(-1, 3), axis=0)) > 4 * target
             ):
                 raise ValueError(
@@ -900,6 +954,9 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
             marks.check_proxy(proxy)
             if len(proxy.polygons)>max(target+1,target*1.025):
                 raise ValueError("The fixed marked network leaves too many triangles for this quad count. Increase Quad Count or mark fewer edges.")
+            if marks.region_layers and not axes and face_shells is None:
+                from .marked import space_region_triangles
+                space_region_triangles(proxy)
         proxy.transform(frame)
         try:
             expected = topology(proxy, clean=True)
@@ -982,7 +1039,8 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                     status = {"FINISHED"}
                 elif patches:
                     outline_source = (tree, to_source, spacing, face_shells) if contours else None
-                    cage = (detail.build(proxy, grid_target, outline_source) if use_detail else guided.solve(
+                    region_rows = bool(marks and marks.region_layers)
+                    cage = (detail.build(proxy, grid_target, outline_source, region_rows=region_rows) if use_detail else guided.solve(
                         engine, proxy, grid_target, options.hard_edges, options.adaptive, seed,
                         tree, to_source, pitch, lines, spacing * frame[0][0] * (target/grid_target)**.5,
                     ))
@@ -992,13 +1050,14 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                         cage.transform(to_source)
                         source_lines = [(to_source @ a, to_source @ b, w) for a,b,w in lines]
                         def original_cage():
-                            original = detail.build(proxy, grid_target, outline_source, split_long=False)
+                            original = detail.build(proxy, grid_target, outline_source, split_long=False, region_rows=region_rows)
                             original.transform(to_source)
                             return original
                         candidate, tracker, tri_ids = planner.generate(
                             cage, mesh, library, tree, face_shells, spacing, target, source_lines,
                             options.hard_edges, alternate_cage=original_cage if contours else None,
                             check_density=contours and use_detail and marks is None,
+                            region_rows=region_rows,
                         )
                     finally:
                         bpy.data.meshes.remove(cage)
@@ -1007,7 +1066,7 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                     bpy.data.meshes.remove(scratch)
                     status = {"FINISHED"}
                 elif use_detail:
-                    candidate = detail.build(proxy, grid_target)
+                    candidate = detail.build(proxy, grid_target, region_rows=bool(marks and marks.region_layers))
                     scratch = work.data
                     work.data = candidate
                     bpy.data.meshes.remove(scratch)
@@ -1110,15 +1169,15 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                                 raise ValueError("A refined quad reversed on its source sheet.")
                             candidate.vertices.foreach_set("co", xyz.ravel())
                             candidate.update()
-                if marks is not None:
-                    marks.apply(candidate)
-                else:
+                if marks is None:
                     transfer_features(candidate, features, max(spacing * 0.12, 1e-9))
                 if patches and abs(count-target) > max(1, .025*target):
                     raise ValueError("Shared strip counts missed the requested budget.")
                 repair_hit = (tracker.sampler(tri_ids) if patches
                               else source_sampler(tree, face_shells, matches, spacing))
                 repaired = not axes and repair_geometry(candidate, mesh, repair_hit)
+                if marks is not None:
+                    marks.apply(candidate)
                 if best is None or abs(count - target) < abs(len(best.polygons) - target):
                     if best is not None:
                         bpy.data.meshes.remove(best)

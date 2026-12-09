@@ -26,6 +26,7 @@ for filename in (
     "caps.py",
     "charts.py",
     "regions.py",
+    "face_set_loops.py",
     "patch_layout.py",
     "surface_worker.py",
     "surface.py",

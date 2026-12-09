@@ -104,3 +104,51 @@ verify(False, True)
 verify(True, False)
 
 verify(True, False, copy_side=True)
+
+
+def verify_region_only(materials):
+    from feature_remesh.surface import edge_marks
+
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4)
+    obj = bpy.context.object
+    mesh = obj.data
+    name = "material_index" if materials else ".sculpt_face_set"
+    if materials:
+        for label in ("Upper", "Lower"):
+            mesh.materials.append(bpy.data.materials.new(label))
+    centers = values(mesh.polygons, "center", np.float32, 3)
+    ids = (centers[:, 2] > 0.17 + 0.25 * centers[:, 0]).astype(np.int32)
+    layer = mesh.attributes.get(name) or mesh.attributes.new(name, "INT", "FACE")
+    layer.data.foreach_set("value", ids if materials else ids + 1)
+    assert edge_marks(mesh, False) is None
+    source = edge_marks(mesh, False, [name]).source_xyz
+
+    scene = bpy.context.scene
+    scene.feature_remesh_settings.symmetry_x = False
+    scene.feature_remesh_settings.materials = materials
+    scene.feature_remesh_target = 1200
+    assert bpy.ops.object.feature_remesh() == {"FINISHED"}
+    result = obj.data
+    assert all(f.loop_total == 4 for f in result.polygons)
+    assert topology(result) == topology(mesh)
+    children = edge_marks(result, False, [name]).source_xyz
+    # The actual label transition on the output must cover every source
+    # segment, and every output transition must belong to such a segment.
+    matched = np.zeros(len(children), dtype=bool)
+    for a, b in source:
+        direction = b - a
+        t = ((children - a) @ direction) / (direction @ direction)
+        offset = children - a - t.clip(0, 1)[:, :, None] * direction
+        on = (np.linalg.norm(offset, axis=2) < 1e-5).all(axis=1)
+        matched |= on
+        intervals = np.sort(t[on], axis=1)
+        intervals = intervals[np.argsort(intervals[:, 0])]
+        assert len(intervals) and np.isclose(intervals[0, 0], 0, atol=1e-5)
+        assert np.isclose(intervals[-1, 1], 1, atol=1e-5)
+        assert np.allclose(intervals[:-1, 1], intervals[1:, 0], atol=1e-5)
+    assert matched.all()
+    bpy.data.objects.remove(obj, do_unlink=True)
+
+
+verify_region_only(False)
+verify_region_only(True)

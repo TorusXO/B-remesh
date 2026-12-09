@@ -36,7 +36,7 @@ def extend_outline_tangents(
     return guide
 
 
-def pair_score(xyz, tri, left, right, shared, contour_source):
+def pair_score(xyz, tri, left, right, shared, contour_source, protected):
     """Estimate a smoothed curvature cross on triangle tangent planes."""
     p = xyz[tri]
     u = unit(p[:, 1] - p[:, 0])
@@ -68,16 +68,17 @@ def pair_score(xyz, tri, left, right, shared, contour_source):
     field = anchor.copy()
     transport = np.exp(4j * (al - ar))
     influence = np.zeros_like(field)
+    guides = outlines | protected
     for faces, angle in ((left, al), (right, ar)):
-        np.add.at(influence, faces[outlines], np.exp(4j * angle[outlines]))
-    if outlines.any():
+        np.add.at(influence, faces[guides], np.exp(4j * angle[guides]))
+    if guides.any() and contour_source is not None:
         _, to_source, spacing, _ = contour_source
         radius = 6 * spacing / np.linalg.norm(np.asarray(to_source)[:3, 0])
         influence += 0.55 * extend_outline_tangents(
-            influence, transport, left, right, cosine, outlines, p.mean(axis=1), radius
+            influence, transport, left, right, cosine, guides, p.mean(axis=1), radius
         )
     # Keep the rail tangent as a strong orientation condition during transport.
-    for _ in range(12 if outlines.any() else 8):
+    for _ in range(12 if guides.any() else 8):
         accum = 2 * anchor + field + 8 * influence
         np.add.at(accum, left, transport * field[right])
         np.add.at(accum, right, np.conj(transport) * field[left])
@@ -173,12 +174,13 @@ def extend_panel_pairs(chosen, order, used, left, right, score, normal_cosine, l
     return selected[keep].tolist() + added
 
 
-def build(proxy, target, contour_source=None, *, split_long=True):
+def build(proxy, target, contour_source=None, *, split_long=True, region_rows=False):
     from .surface import indexed_mesh, mesh_values, SHELL_ANCHOR
 
     xyz = mesh_values(proxy.vertices, "co", np.float32, 3).astype(np.float64)
     tri = mesh_values(proxy.loops, "vertex_index", np.int32).reshape(-1, 3)
     from . import marked
+    from .planner import edge_keys
     protected, parents = marked.marked_edges(proxy)
     if contour_source is not None and split_long and not len(protected):
         xyz, tri = space_long_triangles(xyz, tri)
@@ -196,18 +198,18 @@ def build(proxy, target, contour_source=None, *, split_long=True):
     rings = np.column_stack(
         (shared[:, 1], tri[left, (ka + 2) % 3], shared[:, 0], tri[right, (kb + 2) % 3])
     )
-    align, cosine, outlines = pair_score(xyz, tri, left, right, shared, contour_source)
+    fixed_edges = np.isin(edge_keys(*shared.T), edge_keys(*protected.T))
+    guides = fixed_edges & region_rows
+    align, cosine, outlines = pair_score(xyz, tri, left, right, shared, contour_source, guides)
     edges = np.roll(xyz[rings], -1, axis=1) - xyz[rings]
     turns = np.cross(np.roll(edges, 1, axis=1), edges)
     sine = (turns * unit(turns.sum(axis=1))[:, None, :]).sum(axis=2)
     length = np.linalg.norm(edges, axis=2)
     shape = (sine / np.maximum(length * np.roll(length, 1, axis=1), 1e-30)).min(axis=1)
     score = shape * np.sqrt(length.min(axis=1) / np.maximum(length.max(axis=1), 1e-30))
-    score *= 1 + (0.65 if outlines.any() else 0.30) * align
+    score *= 1 + (0.65 if outlines.any() or guides.any() else 0.30) * align
     order = np.argsort(-score, kind="stable")
-    if len(protected):
-        from .planner import edge_keys
-        order = order[~np.isin(edge_keys(*shared[order].T),edge_keys(*protected.T))]
+    order = order[~fixed_edges[order]]
     order = order[(shape[order] > 0.12) & (cosine[order] > 0.65) & ~outlines[order]]
     used = np.zeros(len(tri), dtype=bool)
     planned = None

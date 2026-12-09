@@ -999,6 +999,11 @@ def relax_surface(mesh, source, *, repair_only=False, project_hit=None, pinned_v
     def unit(x):
         return x / np.maximum(1e-25, np.linalg.norm(x, axis=-1, keepdims=True))
 
+    def spacing(p):
+        lengths = np.linalg.norm(np.roll(p, -1, axis=-2) - p, axis=-1)
+        shortest = lengths.min(axis=-1)
+        return shortest, shortest / np.maximum(1e-25, lengths.max(axis=-1))
+
     def quality(p, normal):
         if repair_only:
             normal = unit(
@@ -1091,6 +1096,12 @@ def relax_surface(mesh, source, *, repair_only=False, project_hit=None, pinned_v
 
             best = score(original_selected)
             moved = pos.copy()
+            # A nearly rectangular sliver scores well on corner angles.
+            # Keep every incident quad inside a spacing envelope, including
+            # neighbors of the folded face. Already thin cells may improve.
+            shortest, aspect = spacing(p)
+            length_floor = np.minimum(shortest, 0.3 * size[:, None])
+            aspect_floor = np.minimum(aspect, 0.25)
             for delta in candidates:
                 trial = np.array(
                     [
@@ -1099,10 +1110,12 @@ def relax_surface(mesh, source, *, repair_only=False, project_hit=None, pinned_v
                         tree.find_nearest(point)[0] for tree, point in zip(trees, pos + delta)
                     ]
                 )
-                q = quality(
-                    np.where(mask[:, :, :, None], trial[:, None, None, :], p), normal
-                )
+                candidate = np.where(mask[:, :, :, None], trial[:, None, None, :], p)
+                q = quality(candidate, normal)
                 accept = score(q) > best + 1e-6
+                length, ratio = spacing(candidate)
+                accept &= ((length >= length_floor * (1 - 1e-7))
+                           & (ratio >= aspect_floor * (1 - 1e-7))).all(axis=1)
                 # A concave neighbor can be repaired without introducing another.
                 accept &= ~((original_selected > -0.001) & (q < -0.32)).any(axis=1)
                 moved[accept] = trial[accept]

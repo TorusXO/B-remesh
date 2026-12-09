@@ -1,7 +1,7 @@
 bl_info = {
     "name": "B-remesh",
     "author": "B-remesh",
-    "version": (0, 23, 4),
+    "version": (0, 24, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > B-remesh",
     "category": "Mesh",
@@ -166,7 +166,12 @@ class FeatureRemeshSettings(bpy.types.PropertyGroup):
     materials: BoolProperty(
         name="Use Materials",
         default=True,
-        description="Protect material borders when pairing triangles",
+        description="Use material boundaries to guide quad edges and nearby rows",
+    )
+    face_set_loops: BoolProperty(
+        name="Face Set Loops",
+        description="Build surrounding quad rows on both sides of enclosed sculpt face sets",
+        default=False,
     )
     normals: BoolProperty(
         name="Use Normals Splitting",
@@ -528,6 +533,8 @@ class FEATURE_OT_run(bpy.types.Operator):
                     bpy.data.meshes.remove(mesh)
                 raise
         retain_surface = retain_surface or self.region_job
+        if self.loop_fallback and mesh != self.surface:
+            mesh["b_remesh_loop_result"] = "Standard remesh: " + self.loop_fallback
         self.result = commit_mesh(
             context,
             self.source,
@@ -541,6 +548,8 @@ class FEATURE_OT_run(bpy.types.Operator):
 
     def report_mesh(self, mesh):
         message = f"{self.input_count} input faces → {len(mesh.polygons)} output faces"
+        if self.job_settings.face_set_loops and mesh.get("b_remesh_loop_result"):
+            message += ". " + mesh["b_remesh_loop_result"]
         side = mesh.get("b_remesh_mirror_source")
         if side:
             message += f". Mirrored the {side} source shape onto the opposite half"
@@ -647,6 +656,7 @@ class FEATURE_OT_run(bpy.types.Operator):
             self.cage = None
             self.field_job = False
             self.region_job = False
+            self.loop_fallback = ""
             self.surface = self.source.data
             reference = self.source.feature_remesh_surface
             if (
@@ -675,6 +685,19 @@ class FEATURE_OT_run(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             self.errors = self.log.open("wb")
             source_count = len(source_mesh.polygons)
+            if self.job_settings.face_set_loops and not self.editor:
+                from .face_set_loops import build, check_options
+
+                try:
+                    check_options(source_mesh, self.job_settings)
+                    mesh = build(context, self.source, source_mesh, target, self.job_settings)
+                except (ValueError, RuntimeError) as issue:
+                    self.loop_fallback = str(issue)
+                    print(f"B-remesh face-set loops: {issue}. Using the standard solver.", flush=True)
+                else:
+                    result = self.finish_mesh(context, mesh, retain_surface=True)
+                    self.cleanup(context)
+                    return result
             if not self.editor and (
                 triangle_count(source_mesh) > 100_000
                 or route_small_contour(source_mesh, self.job_settings, target)
@@ -912,7 +935,7 @@ class FEATURE_PT_panel(bpy.types.Panel):
         edges.label(text="Edge Flow")
         edges.label(text="Automatic contours and quad rows")
         edges.label(text="Hard edges detected above 45°")
-        for prop in ("materials", "normals"):
+        for prop in ("face_set_loops", "materials", "normals"):
             edges.prop(settings, prop)
         edges.prop(settings, "cap_frame")
         misc = layout.box()

@@ -38,6 +38,43 @@ def marked_edges(mesh):
     return edges[labels > 0], labels[labels > 0]
 
 
+def space_region_triangles(mesh):
+    """Improve long triangle fans next to a fixed border before pairing quads."""
+    import bmesh
+    from math import pi
+    from mathutils.bvhtree import BVHTree
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        layer = bm.edges.layers.int[LAYER]
+        surface = BVHTree.FromBMesh(bm)
+        fixed = {v for e in bm.edges if e[layer] or not e.is_manifold
+                 or e.calc_face_angle() >= pi / 4 for v in e.verts}
+        movable = [v for v in bm.verts if v not in fixed and v.link_faces]
+        for _ in range(6):
+            edges = [e for e in bm.edges if not e[layer] and e.is_manifold
+                     and e.calc_face_angle() < pi / 4]
+            bmesh.ops.beautify_fill(bm, faces=list(bm.faces), edges=edges, method="AREA")
+            for vertex in movable:
+                rest = vertex.co.copy()
+                mean = sum((e.other_vert(vertex).co for e in vertex.link_edges),
+                           rest * 0) / len(vertex.link_edges)
+                point = surface.find_nearest(rest.lerp(mean, 0.45))[0]
+                fan = list(vertex.link_faces)
+                normals = [f.normal.copy() for f in fan]
+                vertex.co = point
+                for face in fan:
+                    face.normal_update()
+                if any(f.normal.dot(n) < 0.65 for f, n in zip(fan, normals)):
+                    vertex.co = rest
+                    for face in fan:
+                        face.normal_update()
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+
+
 def separate_diagonals(mesh, xyz, triangles, shells):
     """Keep tessellation diagonals private when adjacent polygons use the same endpoints."""
     if len(mesh.polygons) == len(triangles):
@@ -95,7 +132,8 @@ def separate_diagonals(mesh, xyz, triangles, shells):
 
 
 class EdgeMarks:
-    def __init__(self, mesh, ids, channels):
+    def __init__(self, mesh, ids, channels, *, region_layers=()):
+        self.region_layers = region_layers
         self.pairs = values(mesh.edges, "vertices", np.int32, 2)[ids]
         self.labels = np.arange(1, len(ids) + 1, dtype=np.int32)
         self.channels = {
@@ -394,7 +432,7 @@ class EdgeMarks:
         mesh.update()
 
 
-def plan(cage, target, lines, sharp):
+def plan(cage, target, lines, sharp, region_rows=False):
     xyz = values(cage.vertices, "co", np.float32, 3)
     cells = values(cage.loops, "vertex_index", np.int32).reshape(-1, 4)
     edges, ids = planner.edge_table(cells)
@@ -404,8 +442,24 @@ def plan(cage, target, lines, sharp):
             f"The cage needs at least {len(cells):,} quads to retain its fixed edges at this resolution. Increase Quad Count or mark fewer edges."
         )
     keys = planner.edge_keys(*edges.T)
-    inds = np.searchsorted(keys, planner.edge_keys(*pairs.T))
-    rails, _ = planner.feature_rails(xyz, cells, edges, ids, lines, sharp)
+    fixed_keys = planner.edge_keys(*pairs.T)
+    inds = np.searchsorted(keys, fixed_keys)
+    owners = np.arange(len(xyz))
+    if region_rows and np.all(np.unique(pairs, return_counts=True)[1] == 2):
+        # A closed separator gets one continuous row on each side. Its
+        # original vertices stay on the centerline and keep their parents.
+        coords, faces, lineage, added = planner.collar_cycles(
+            xyz, cells, edges, ids, np.isin(keys, fixed_keys), open_paths=True, trim=False
+        )
+        if added and len(faces) <= target:
+            sides = np.roll(coords[faces], -1, axis=1) - coords[faces]
+            turns = np.cross(np.roll(sides, 1, axis=1), sides)
+            if np.all((turns * turns.sum(axis=1, keepdims=True)).sum(axis=2) > 0):
+                xyz, cells, owners = coords, faces, lineage
+                edges, ids = planner.edge_table(cells)
+                keys = planner.edge_keys(*edges.T)
+                inds = np.searchsorted(keys, fixed_keys)
+    rails, _ = planner.feature_rails(xyz, cells, edges, ids, lines, sharp and not region_rows)
     rails[inds] = True
     contour = cage.attributes.get(".b_remesh_outline")
     outlines = np.empty(0, np.uint64)
@@ -425,4 +479,4 @@ def plan(cage, target, lines, sharp):
     e = inds[owner]
     a = np.where(offset == 0, edges[e, 0], starts[e] + offset - 1)
     b = np.where(offset == n[owner] - 1, edges[e, 1], starts[e] + offset)
-    return grid, (np.column_stack((a, b)).astype(np.int32), labels[owner])
+    return grid, (np.column_stack((a, b)).astype(np.int32), labels[owner]), owners

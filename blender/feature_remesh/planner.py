@@ -412,7 +412,7 @@ def intervals(xyz, cells, edges, ids, target, *, rebalance=False, check_density=
     return best[group]
 
 
-def tessellate(xyz, cells, edges, ids, counts, rail_keys, outline_keys):
+def tessellate(xyz, cells, edges, ids, counts, rail_keys, outline_keys, *, face_values=None):
     """Share edge sample indices across charts, including reversed and non-square grids."""
     pieces = [xyz]
     seeds = [np.arange(len(xyz))[:, None].repeat(4, axis=1)]
@@ -447,9 +447,12 @@ def tessellate(xyz, cells, edges, ids, counts, rail_keys, outline_keys):
             outline_pairs.extend(pairwise(chain))
     off = int(starts[-1])
     quads = []
+    child_values = []
     sizes = counts[ids[:, :2]]
     for w, h in np.unique(sizes, axis=0):
         group = np.flatnonzero((sizes == [w, h]).all(axis=1))
+        if face_values is not None:
+            child_values.append(np.repeat(face_values[group], w * h))
         vs = cells[group]
         grid = np.empty((len(vs), h + 1, w + 1), np.int32)
         for k in range(4):
@@ -495,13 +498,14 @@ def tessellate(xyz, cells, edges, ids, counts, rail_keys, outline_keys):
                 axis=-1,
             ).reshape(-1, 4)
         )
-    return (
+    grid = (
         np.concatenate(pieces),
         np.concatenate(quads),
         np.concatenate(seeds),
         np.asarray(rail_pairs, dtype=np.int32).reshape(-1, 2),
         np.asarray(outline_pairs, dtype=np.int32).reshape(-1, 2),
     )
+    return grid if face_values is None else (*grid, np.concatenate(child_values))
 
 
 def fit_guides(xyz, cells, edges, artist, lines):
@@ -887,6 +891,7 @@ def generate(
     mirror_axis=None,
     alternate_cage=None,
     check_density=False,
+    region_rows=False,
 ):
     from .surface import indexed_mesh, indexed_topology, match_shells, source_sampler, anchored_shells
     from .tracking import SourceTriangles
@@ -909,8 +914,8 @@ def generate(
         coarse = values(candidate.vertices, "co", np.float32, 3)
         seeds = tracker.locate(coarse, coarse_hit)
         if candidate.attributes.get(marked.LAYER) is not None:
-            grid,protected=marked.plan(candidate,target,lines,sharp)
-            owners=np.arange(len(coarse))
+            grid, protected, owners = marked.plan(candidate, target, lines, sharp, region_rows)
+            seeds = seeds[owners]
         else:
             seeds, owners, grid = layout(candidate, target, lines, sharp, tracker, seeds, check_density=check_density)
         xyz, cells, parents, _, _ = grid
@@ -962,7 +967,8 @@ def generate(
         xyz[rim, mirror_axis] = 0
         projected[rim, mirror_axis] = 0
     xyz = bounded_move(xyz.astype(np.float32), projected.copy(), cells)
-    xyz, triangles = relax(xyz, cells, rails, tracker, triangles, 8 if not lines else 5, fixed_vertices=fixed)
+    iterations = 32 if region_rows else (8 if not lines else 5)
+    xyz, triangles = relax(xyz, cells, rails, tracker, triangles, iterations, fixed_vertices=fixed)
     if len(outlines):
         from .contours import fit_panel_rows
 

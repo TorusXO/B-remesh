@@ -75,6 +75,22 @@ Contour cages and fixed marked rows use their own spacing constraints.
 Assign seams, sharp edges, bevel weights and positive edge creases with Blender
 or other modeling tools; B-remesh honors those marks automatically. Use Materials
 protects material borders. Use Normals Splitting also honors corner normals.
+On the general quad-row solver, sculpt face sets guide the layout directly.
+Use Materials applies the same treatment to material-slot boundaries. Both
+sides share the border edges, and simple closed borders can carry a parallel
+row on each side. Densely sampled painted borders can be simplified to fit
+the quad budget.
+For rows wrapping around eyes, lips or other painted islands on a closed
+sculpt, enable Face Set Loops in Edge Flow. Paint a closed face set for
+each feature. A second face set inside it creates a band for concentric
+rows. At junctions, incident patches share a single vertex and sample
+each border between junctions together. Tapered three-sided regions
+drop columns toward their tips. Small repeated
+stair steps in the paint can be rounded at the requested quad spacing.
+Material conversion is optional. When Use Materials is enabled, material
+borders also divide patches. The status message identifies a switch to the
+standard solver when a patch cannot fit the budget or shape, or other
+active constraints require it.
 The sidebar provides automatic flow without a curve picker, edge editing tools
 or a Qt editor button. Cap Grid remains available for rounded painted caps.
 
