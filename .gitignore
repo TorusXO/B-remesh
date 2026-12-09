@@ -1,0 +1,8 @@
+/build*/
+/dist/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+*.blend
+*.blend[0-9]
+engine_path.txt
