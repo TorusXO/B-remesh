@@ -143,14 +143,14 @@ class EdgeMarks:
         self.partner = np.arange(len(ids) + 1, dtype=np.int32)
         self.side = 1
 
-    def prepare_symmetry(self, mesh, axis, *, copy_one_side=False):
+    def prepare_symmetry(self, mesh, axis, *, copy_one_side=False, source_side=0):
         # Plan the side bearing the marks. If marks occur on both sides,
         # protect corresponding edges before simplifying the chosen half.
         self.axis = axis
         coordinates = self.source_xyz[:, :, axis]
         negative = coordinates.max(axis=1) <= 0
         positive = coordinates.min(axis=1) >= 0
-        self.side = -1 if negative.sum() > positive.sum() else 1
+        self.side = source_side or (-1 if negative.sum() > positive.sum() else 1)
         self.copy_one_side = copy_one_side
         if copy_one_side:
             # The other half is replaced. Its triangulation and mark channels
@@ -189,7 +189,7 @@ class EdgeMarks:
             present = where < len(sorted_keys) and sorted_keys[where] == key
             if max(h[2] for h in hits) > tol or not present:
                 raise ValueError(
-                    "Marked edges on opposite sides have no matching mirrored edge. Use a single symmetry side or disable symmetry."
+                    "Marked edges on opposite sides have no matching mirrored edge. Enable Mirror One Side to copy the more heavily marked half."
                 )
             label = self.labels[row]
             opposite = marked_keys.get(key)

@@ -35,6 +35,70 @@ def check_options(mesh, options):
         )
 
 
+def merge_unresolvable_sets(mesh, target, *, over_budget=False):
+    """Merge dense face-set speckles into adjacent regions at the target spacing."""
+    layer = mesh.attributes[".sculpt_face_set"]
+    labels = mesh_values(layer.data, "value", np.int32)
+    _, sizes = np.unique(labels, return_counts=True)
+    if not over_budget and len(sizes) <= max(32, target // 16):
+        return None, 0
+
+    corner_edges = mesh_values(mesh.loops, "edge_index", np.int32)
+    counts = np.bincount(corner_edges, minlength=len(mesh.edges))
+    offsets = np.cumsum(counts) - counts
+    corners = np.argsort(corner_edges, kind="stable")
+    face_index = np.repeat(
+        np.arange(len(labels), dtype=np.int32),
+        mesh_values(mesh.polygons, "loop_total", np.int32),
+    )
+    left, right = face_index[corners[offsets[counts == 2, None] + [0, 1]]].T
+    same = labels[left] == labels[right]
+    roots = connected_faces(len(labels), left[same], right[same])
+    owners, patch = np.unique(roots, return_inverse=True)
+    area = np.bincount(patch, weights=mesh_values(mesh.polygons, "area", np.float32))
+    small = area < (1 if over_budget else 8) * area.sum() / target
+    if not small.any():
+        return None, 0
+
+    # Flood from resolvable patches, favoring larger neighboring patches
+    # when fronts meet.
+    a, b = patch[left[~same]], patch[right[~same]]
+    order = np.argsort(area, kind="stable")
+    priority = np.empty(len(area), dtype=np.int32)
+    priority[order] = np.arange(len(area), dtype=np.int32)
+    assignment = np.where(small, -1, priority)
+    for _ in range(32):
+        pending = assignment < 0
+        wait_a, wait_b = pending[a], pending[b]
+        to_a, to_b = wait_a & ~wait_b, wait_b & ~wait_a
+        if not (to_a.any() or to_b.any()):
+            break
+        np.maximum.at(assignment, a[to_a], assignment[b[to_a]])
+        np.maximum.at(assignment, b[to_b], assignment[a[to_b]])
+    # A disconnected shell may consist entirely of tiny patches. Give any
+    # remaining cluster an adjacent label, or its own largest label if isolated.
+    pending = assignment < 0
+    if pending.any():
+        wait_a, wait_b = pending[a], pending[b]
+        inside = wait_a & wait_b
+        clusters = connected_faces(len(area), a[inside], b[inside])
+        preferred = np.full(len(area), -1, dtype=np.int32)
+        to_a, to_b = wait_a & ~wait_b, wait_b & ~wait_a
+        np.maximum.at(preferred, clusters[a[to_a]], assignment[b[to_a]])
+        np.maximum.at(preferred, clusters[b[to_b]], assignment[a[to_b]])
+        unresolved = pending & (preferred[clusters] < 0)
+        np.maximum.at(preferred, clusters[unresolved], priority[unresolved])
+        assignment[pending] = preferred[clusters[pending]]
+    merged = assignment != priority
+    if not merged.any():
+        return None, 0
+    mapped = labels[owners].copy()
+    mapped[merged] = mapped[order[assignment[merged]]]
+    work = mesh.copy()
+    work.attributes[layer.name].data.foreach_set("value", mapped[patch])
+    return work, int(merged.sum())
+
+
 def rims(faces, *, tessellated=False):
     """Ordered boundary cycles in face winding, including holes."""
     end = np.roll(faces, -1, axis=1)
@@ -262,7 +326,11 @@ def balance_quads(points, cells, surface, fixed):
             across = planner.unit(np.cross(normals.mean(axis=1), direction))
             # At a crease the straight descent direction can invert a
             # neighboring quad. Try oblique steps on its tangent plane.
-            directions = (direction, planner.unit(direction + across), planner.unit(direction - across))
+            directions = (
+                direction,
+                planner.unit(direction + across),
+                planner.unit(direction - across),
+            )
             for move, step in itertools.product(directions, (0.25, 0.10, 0.035)):
                 trial = nearest_points(surface, original + move * (step * size[:, None]))
                 rings = np.where(local[..., None], trial[:, None, None, :], p)

@@ -31,9 +31,10 @@ class RemeshJob:
             "settings": {
                 key: value
                 for key, value in vars(operator.job_settings).items()
-                if key not in {"cap_matrix", "flow_lines"}
+                if key not in {"cap_matrix", "flow_lines", "mirror_side", "mirror"}
             },
             "flow_lines": getattr(operator.job_settings, "flow_lines", []),
+            "mirror_direction": operator.mirror_direction,
             "matrix": [list(row) for row in operator.source.matrix_world],
             "target": operator.target,
             "engine": engine,
@@ -149,7 +150,7 @@ def solve(folder):
 
         addon.progress.receiver = progress
         progress(0.05, "Reading input mesh")
-        if bpy.ops.object.feature_remesh() != {"FINISHED"}:
+        if bpy.ops.object.feature_remesh(mirror_direction=config.get("mirror_direction", 0)) != {"FINISHED"}:
             raise ValueError("The solver cancelled the remesh")
         progress(0.98, "Returning mesh to Blender")
         mesh = obj.data

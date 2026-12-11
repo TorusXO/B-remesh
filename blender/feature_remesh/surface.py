@@ -481,10 +481,14 @@ def indexed_mesh(name, positions, faces):
 SHELL_ANCHOR = ".b_remesh_shell_anchor"
 
 
-def manifold_proxy(xyz, indices, budget, marks=None, mirror_check=None, pins=(), shells=None):
+def manifold_proxy(xyz, indices, budget, marks=None, mirror_check=None, pins=(), shells=None,
+                   *, triangle_parents=None):
     base = indexed_mesh("Stitched working surface", xyz, indices)
     obj = bpy.data.objects.new("B-remesh decimation", base)
     try:
+        if triangle_parents is not None:
+            layer = base.attributes.new(".b_remesh_panel_parent", "INT", "FACE")
+            layer.data.foreach_set("value", triangle_parents)
         if shells is not None:
             layer = base.attributes.new(SHELL_ANCHOR, "INT", "POINT")
             layer.data.foreach_set("value", shells + 1)
@@ -826,15 +830,20 @@ def route_small_contour(mesh, options, target):
             )
 
 
-def remesh_surface(context, owner, mesh, options, target, engine):
+def remesh_surface(context, owner, mesh, options, target, engine, *, soft_face_sets=False):
     axes = tuple(i for i, axis in enumerate("xyz") if getattr(options, f"symmetry_{axis}"))
     features = []
     has_guides = bool(getattr(options, "flow_lines", ())) or guided.has_flow_guides(mesh)
     regions = has_regions(mesh, options)
     fixed_rows = len(axes)<=1 and options.plan_rows and not (options.vertex_color or has_guides)
-    layers = ([".sculpt_face_set"] + (["material_index"] if options.materials else [])) if fixed_rows and regions else ()
+    layers = []
+    if fixed_rows and regions:
+        if not soft_face_sets:
+            layers.append(".sculpt_face_set")
+        if options.materials:
+            layers.append("material_index")
     marks = edge_marks(mesh,options.normals,layers)
-    unconstrained = not axes and marks is None and not regions
+    unconstrained = not axes and marks is None and (not regions or soft_face_sets)
     local_grid_allowed = unconstrained and not has_guides and not options.vertex_color
     use_detail = local_grid_allowed and target >= 65536 and triangle_count(mesh) > 2*target
     explicit = has_guides and options.guide_strength > 0 and target >= 256
@@ -848,7 +857,13 @@ def remesh_surface(context, owner, mesh, options, target, engine):
         axes,
         features,
         local_grid_allowed,
+        soft_face_sets,
     )
+    if soft_face_sets and local_grid_allowed and target >= 65536:
+        try:
+            return _remesh_surface(*args, True, refine=True)
+        except (ValueError, RuntimeError) as exc:
+            print(f"B-remesh dense face-set grid declined: {exc}", flush=True)
     if marks is not None:
         if fixed_rows:
             if axes:
@@ -856,7 +871,12 @@ def remesh_surface(context, owner, mesh, options, target, engine):
                     mesh,
                     axes[0],
                     copy_one_side=getattr(options, "mirror_one_side", False),
+                    source_side=getattr(options, "mirror_side", 0),
                 )
+                if not len(marks.pairs):
+                    return _remesh_surface(*args, True, refine=True, patches=True,
+                                           contours=options.hard_edges and options.follow_contours,
+                                           mirror=True)
             if (
                 (axes or not marks.region_layers)
                 and len(marks.pairs) > 4 * target
@@ -869,10 +889,27 @@ def remesh_surface(context, owner, mesh, options, target, engine):
                 return _remesh_surface(*args, True, refine=True, patches=True,
                                        contours=options.hard_edges and options.follow_contours,
                                        mirror=bool(axes), marks=marks)
+            except planner.CageFitError:
+                if axes or not marks.region_layers:
+                    raise
+                # Fixed paint samples can consume most of the coarse triangle
+                # budget. Give the proxy one triangle per planned cage quad.
+                # Border simplification can reindex marks, so start from source.
+                progress.report(0.15, "Refining the cage around fixed region borders")
+                return _remesh_surface(*args, True, refine=True, patches=True,
+                                       contours=options.hard_edges and options.follow_contours,
+                                       marks=edge_marks(mesh, options.normals, layers), cage_scale=2.2)
             except OpenSymmetryBoundary:
+                if getattr(options, "mirror_side", 0):
+                    raise
                 marks = edge_marks(mesh,options.normals)
         if marks is not None:
             features.extend(marks.legacy_features())
+    if getattr(options, "mirror_side", 0):
+        if options.vertex_color or has_guides:
+            raise ValueError("Mirroring a chosen side requires disabling vertex-color density and flow guides.")
+        return _remesh_surface(*args, True, refine=True, patches=True,
+                               contours=options.hard_edges and options.follow_contours, mirror=True)
     if (len(axes) == 1 and contour_requested(mesh, options, target)
             and not (features or regions or has_guides or options.vertex_color)):
         try:
@@ -911,7 +948,7 @@ def remesh_surface(context, owner, mesh, options, target, engine):
 
 
 def _remesh_surface(context, owner, mesh, options, target, engine, axes, features,
-                    local_grid_allowed, use_detail, *, refine, patches=False, contours=False, mirror=False, marks=None, cage_scale=1.0):
+                    local_grid_allowed, soft_face_sets, use_detail, *, refine, patches=False, contours=False, mirror=False, marks=None, cage_scale=1.0):
     frame = normalized_frame(mesh, axes)
     progress.report(0.1, "Preparing surface for field-aligned remeshing")
     grid_target, grid_levels = target, 0
@@ -924,12 +961,20 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
         budget = round(grid_target / 2.2) if use_detail else proxy_budget(grid_target)
         budget = round(budget * cage_scale)
     reduced = marks is not None or triangle_count(mesh) > 2 * budget
+    # Invalid imported fans can be repaired by simplify even when the
+    # source triangle count already fits inside the proxy budget.
     library = ctypes.CDLL(str(Path(engine).with_name("BRemeshField.dll")))
+    if soft_face_sets and not reduced:
+        try:
+            indexed_topology(mesh, library, source=True)
+        except ValueError:
+            reduced = True
     mirror_check = None
+    planning_side = marks.side if marks else (getattr(options, "mirror_side", 0) or 1)
     if mirror and getattr(options, "mirror_one_side", False):
         from . import symmetry
         from functools import partial
-        mirror_check = partial(symmetry.source_half_topology, axis=axes[0], side=marks.side if marks else 1,
+        mirror_check = partial(symmetry.source_half_topology, axis=axes[0], side=planning_side,
                                tolerance=1e-5 / frame[0][0], library=library)
     proxy, source_topology, face_shells, mirror_reference = (
         simplify(mesh, budget, library, complex_budget=round(target / 2.2) if local_grid_allowed and not patches else None,
@@ -988,7 +1033,11 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
         tree = BVHTree.FromObject(source, context.evaluated_depsgraph_get(), deform=False)
         to_source = frame.inverted()
         pitch = guided.paint_pitch(mesh, options)
-        lines = guided.prepare_lines(mesh, options, frame, features) if not axes else []
+        painted_source = None
+        if soft_face_sets and use_detail:
+            layer = mesh.attributes[".sculpt_face_set"]
+            painted_source = tree, to_source, mesh_values(layer.data, "value", np.int32)
+        lines = guided.prepare_lines(mesh, options, frame, features) if not (axes or painted_source) else []
         use_guided = not axes and (pitch is not None or bool(lines) or options.adaptive > 0)
         explicit_guides = options.guide_strength > 0 and (
             getattr(options, "flow_lines", ()) or guided.has_flow_guides(mesh)
@@ -1032,7 +1081,7 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                 if mirror:
                     from . import symmetry
                     candidate, half_signature = symmetry.solve(proxy, axes[0], mesh, library, tree, face_shells,
-                                               to_source, spacing, target, marks=marks, contours=contours)
+                                               to_source, spacing, target, marks=marks, contours=contours, side=planning_side)
                     scratch = work.data
                     work.data = candidate
                     bpy.data.meshes.remove(scratch)
@@ -1040,7 +1089,7 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                 elif patches:
                     outline_source = (tree, to_source, spacing, face_shells) if contours else None
                     region_rows = bool(marks and marks.region_layers)
-                    cage = (detail.build(proxy, grid_target, outline_source, region_rows=region_rows) if use_detail else guided.solve(
+                    cage = (detail.build(proxy, grid_target, outline_source, region_rows=region_rows, painted=painted_source) if use_detail else guided.solve(
                         engine, proxy, grid_target, options.hard_edges, options.adaptive, seed,
                         tree, to_source, pitch, lines, spacing * frame[0][0] * (target/grid_target)**.5,
                     ))
@@ -1050,7 +1099,7 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                         cage.transform(to_source)
                         source_lines = [(to_source @ a, to_source @ b, w) for a,b,w in lines]
                         def original_cage():
-                            original = detail.build(proxy, grid_target, outline_source, split_long=False, region_rows=region_rows)
+                            original = detail.build(proxy, grid_target, outline_source, split_long=False, region_rows=region_rows, painted=painted_source)
                             original.transform(to_source)
                             return original
                         candidate, tracker, tri_ids = planner.generate(
@@ -1066,7 +1115,10 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                     bpy.data.meshes.remove(scratch)
                     status = {"FINISHED"}
                 elif use_detail:
-                    candidate = detail.build(proxy, grid_target, region_rows=bool(marks and marks.region_layers))
+                    candidate = detail.build(
+                        proxy, grid_target, region_rows=bool(marks and marks.region_layers),
+                        painted=painted_source,
+                    )
                     scratch = work.data
                     work.data = candidate
                     bpy.data.meshes.remove(scratch)
@@ -1103,13 +1155,14 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
                     continue
                 actual = topology(candidate)
                 if mirror_reference is not None:
-                    axis, side = axes[0], marks.side if marks else 1
+                    axis, side = axes[0], planning_side
                     original_half, mirrored = mirror_reference
                     if half_signature != original_half or actual != mirrored:
                         raise ValueError("The cage changed a shell, hole or boundary from the original planning half.")
-                    if actual != expected:
+                    if actual != expected or getattr(options, "mirror_side", 0):
                         mirror_source = (axis, side)
                         candidate["b_remesh_mirror_source"] = ("+" if side == 1 else "−") + "XYZ"[axis]
+                    if actual != expected:
                         candidate["b_remesh_mirrored_topology"] = True
                         print(f"B-remesh verified source half {original_half} and mirrored topology {mirrored}", flush=True)
                         expected = mirrored

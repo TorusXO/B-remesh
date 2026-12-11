@@ -877,6 +877,79 @@ class CageFitError(ValueError):
     """The sampled cage is too coarse to fit within the source distance limit."""
 
 
+def refit_patch_neighborhoods(xyz, cells, tracker, triangles, fixed, spacing, distant):
+    """Fit near misses together with their incident quads, holding marked rows fixed."""
+    if np.isin(distant, fixed).any():
+        return False
+    active = np.zeros(len(xyz), bool)
+    active[distant] = True
+    for _ in range(2):
+        active[cells[active[cells].any(axis=1)]] = True
+    active[fixed] = False
+    incident = cells[active[cells].any(axis=1)]
+    if not len(incident):
+        return False
+    vertices, inverse = np.unique(incident, return_inverse=True)
+    faces = inverse.reshape(incident.shape)
+    edges, edge_ids = edge_table(faces)
+    free = active[vertices]
+    free[edges[np.bincount(edge_ids.ravel()) == 1]] = False
+    if not free.any():
+        return False
+    old = xyz[vertices]
+    points = old.astype(np.float64)
+    seeds = triangles[vertices].copy()
+    sides = np.roll(points[faces], -1, axis=1) - points[faces]
+    turns = np.cross(np.roll(sides, 1, axis=1), sides)
+    normal = unit(turns.sum(axis=1))
+    area = (turns * normal[:, None]).sum(axis=2)
+    lengths = np.linalg.norm(sides, axis=2)
+    scale = lengths * np.roll(lengths, 1, axis=1)
+    floor = np.clip(0.4 * area, 0.006 * scale, 0.12 * scale)
+
+    for _ in range(24):
+        closest, located = tracker.walk(points[free], seeds[free])
+        seeds[free] = located
+        delta = closest - points[free]
+        distance = np.linalg.norm(delta, axis=1)
+        points[free] += delta * np.maximum(0, 1 - 0.7 * spacing / distance.clip(1e-30))[:, None]
+        # A straight projection can cross the opposite edge of a narrow quad.
+        # Share the correction among the free vertices of each pinched corner
+        # along the gradients of its signed area.
+        for _ in range(28):
+            sides = np.roll(points[faces], -1, axis=1) - points[faces]
+            turns = np.cross(np.roll(sides, 1, axis=1), sides)
+            current = unit(turns.sum(axis=1))
+            original_side = (turns * normal[:, None]).sum(axis=2)
+            current_side = (turns * current[:, None]).sum(axis=2)
+            deficit = floor - np.minimum(original_side, current_side)
+            face, corner = np.nonzero(deficit > 0)
+            if not len(face):
+                break
+            prev = faces[face, (corner - 1) % 4]
+            pivot = faces[face, corner]
+            nxt = faces[face, (corner + 1) % 4]
+            direction = np.where((original_side[face, corner] < current_side[face, corner])[:, None],
+                                 normal[face], current[face])
+            gprev = np.cross(direction, points[nxt] - points[pivot])
+            gnext = np.cross(direction, points[pivot] - points[prev])
+            corners = np.column_stack((prev, pivot, nxt))
+            gradient = np.stack((gprev, -gprev - gnext, gnext), axis=1) * free[corners, None]
+            step = deficit[face, corner] / (gradient**2).sum(axis=(1, 2)).clip(1e-30)
+            shift = np.zeros_like(points)
+            np.add.at(shift, corners, gradient * step[:, None, None])
+            count = np.bincount(corners.ravel(), minlength=len(points)).clip(1)
+            points += 0.9 * shift / count[:, None]
+
+        trial = bounded_move(old, points.astype(np.float32), faces)
+        closest, located = tracker.walk(trial, seeds)
+        if (np.linalg.norm(trial - closest, axis=1).max() <= 0.75 * spacing
+                and np.linalg.norm(trial - old, axis=1).max() <= spacing):
+            xyz[vertices], triangles[vertices] = trial, located
+            return True
+    return False
+
+
 def generate(
     cage,
     mesh,
@@ -996,9 +1069,12 @@ def generate(
         xyz = bounded_move(xyz, trial, cells)
         error = np.linalg.norm(closest - xyz, axis=1)
     if error.max() > 0.75 * spacing:
-        raise CageFitError(
-            f"A patch vertex is {error.max() / spacing:.2f} target edge lengths from its source sheet."
-        )
+        missed = np.flatnonzero(error > 0.75 * spacing)
+        if (protected is None or mirror_axis is not None or error.max() > 1.5 * spacing
+                or not refit_patch_neighborhoods(xyz, cells, tracker, triangles, fixed, spacing, missed)):
+            raise CageFitError(
+                f"A patch vertex is {error.max() / spacing:.2f} target edge lengths from its source sheet."
+            )
     result = indexed_mesh("Source-tracked patch grid", xyz, cells)
     try:
         if protected is not None:

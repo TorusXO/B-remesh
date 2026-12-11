@@ -1,7 +1,7 @@
 bl_info = {
     "name": "B-remesh",
     "author": "B-remesh",
-    "version": (0, 24, 0),
+    "version": (0, 25, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > B-remesh",
     "category": "Mesh",
@@ -28,7 +28,7 @@ from bpy.props import (
 )
 
 from .bridge import GUIDE, commit_mesh, result_mesh_from_obj, serialize
-from . import guided, progress
+from . import guided, mirror_picker, progress
 from .remesh_worker import RemeshJob
 
 _running_job = None
@@ -218,6 +218,13 @@ class FeatureRemeshSettings(bpy.types.PropertyGroup):
             "A marked cage copies the marks from the half with more marked edges. Turn off to fit both source sides"
         ),
     )
+    mirror: BoolProperty(
+        name="Mirror",
+        description="Choose the source side in the viewport when you click Remesh",
+        get=lambda self: self.get("mirror", self.mirror_one_side or self.symmetry_x
+                                  or self.symmetry_y or self.symmetry_z),
+        set=lambda self, value: self.__setitem__("mirror", value),
+    )
     hide_input: BoolProperty(
         name="Replace Input Mesh",
         default=True,
@@ -379,12 +386,18 @@ class FEATURE_OT_run(bpy.types.Operator):
     bl_label = "Remesh selected mesh"
     bl_options = {"REGISTER", "UNDO"}
     editor: BoolProperty(name="Open Qt editor", default=False, options={"HIDDEN"})
+    mirror_direction: IntProperty(
+        name="Mirror source direction", min=-3, max=3, default=0,
+        description="Signed local axis of the source half (1=X, 2=Y, 3=Z)",
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
 
     @classmethod
     def poll(cls, context):
         obj = context.active_object
         return (
             _running_job is None
+            and mirror_picker.active is None
             and context.mode in {"OBJECT", "SCULPT"}
             and obj
             and obj.type == "MESH"
@@ -399,6 +412,10 @@ class FEATURE_OT_run(bpy.types.Operator):
 
     def cleanup(self, context):
         global _running_job
+        if getattr(self, "_picker", None) is not None:
+            if mirror_picker.active is self._picker:
+                mirror_picker.close()
+            self._picker = None
         if getattr(self, "worker", None) is not None:
             self.worker.close()
             self.worker = None
@@ -597,6 +614,20 @@ class FEATURE_OT_run(bpy.types.Operator):
             fit_regions(source, self.cage, settings, engine, target=target)
         return False
 
+    def invoke(self, context, event):
+        self._interactive = True
+        if self.editor or not context.scene.feature_remesh_settings.mirror:
+            return self.execute(context)
+        if not context.area or context.area.type != "VIEW_3D":
+            self.report({"WARNING"}, "Choose the mirror side in a 3D viewport.")
+            return {"CANCELLED"}
+        region = (context.region if context.region.type == "WINDOW" else
+                  next(r for r in context.area.regions if r.type == "WINDOW"))
+        with context.temp_override(region=region):
+            self._picker = mirror_picker.begin(context)
+        context.window_manager.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
     def execute(self, context):
         global _running_job
         try:
@@ -631,6 +662,12 @@ class FEATURE_OT_run(bpy.types.Operator):
             )
             # Override saved scene options at the job boundary, including worker runs.
             self.job_settings.flow_lines = []
+            if self.mirror_direction or (getattr(self, "_interactive", False) and not self.editor):
+                for i, axis in enumerate("xyz", start=1):
+                    setattr(self.job_settings, "symmetry_" + axis, abs(self.mirror_direction) == i)
+                self.job_settings.mirror_one_side = bool(self.mirror_direction)
+            self.job_settings.mirror_side = (1 if self.mirror_direction > 0 else
+                                             -1 if self.mirror_direction < 0 else 0)
             self.job_settings.cap_matrix = {
                 "BORDER": None,
                 "LOCAL": np.eye(3),
@@ -680,26 +717,52 @@ class FEATURE_OT_run(bpy.types.Operator):
                 self.timer = context.window_manager.event_timer_add(
                     0.15, window=context.window
                 )
-                context.window_manager.modal_handler_add(self)
+                if not getattr(self, "_already_modal", False):
+                    context.window_manager.modal_handler_add(self)
                 self.redraw(context)
                 return {"RUNNING_MODAL"}
             self.errors = self.log.open("wb")
             source_count = len(source_mesh.polygons)
             if self.job_settings.face_set_loops and not self.editor:
-                from .face_set_loops import build, check_options
+                from .face_set_loops import build, check_options, merge_unresolvable_sets
+                from .panel_curves import fit_over_budget
+
+                mesh = fit_over_budget(self.source, source_mesh, target, engine, self.job_settings)
+                if mesh is not None:
+                    result = self.finish_mesh(context, mesh, retain_surface=True)
+                    self.cleanup(context)
+                    return result
 
                 try:
                     check_options(source_mesh, self.job_settings)
-                    mesh = build(context, self.source, source_mesh, target, self.job_settings)
+                    prepared, merged = merge_unresolvable_sets(source_mesh, target)
+                    if prepared is None:
+                        mesh = build(context, self.source, source_mesh, target, self.job_settings)
                 except (ValueError, RuntimeError) as issue:
                     self.loop_fallback = str(issue)
                     print(f"B-remesh face-set loops: {issue}. Using the standard solver.", flush=True)
                 else:
+                    if prepared is not None:
+                        try:
+                            progress.report(0.08, "Fitting flow to resolvable face sets")
+                            mesh = remesh_surface(
+                                context, self.source, prepared, self.job_settings,
+                                target, engine, soft_face_sets=True,
+                            )
+                            mesh["b_remesh_loop_result"] = (
+                                f"Face Set Flow. Merged {merged:,} undersized patches"
+                            )
+                        finally:
+                            bpy.data.meshes.remove(prepared)
                     result = self.finish_mesh(context, mesh, retain_surface=True)
                     self.cleanup(context)
                     return result
             if not self.editor and (
                 triangle_count(source_mesh) > 100_000
+                or self.mirror_direction
+                or (self.job_settings.face_set_loops and sum(
+                    getattr(self.job_settings, "symmetry_" + axis) for axis in "xyz"
+                ) == 1)
                 or route_small_contour(source_mesh, self.job_settings, target)
                 or (self.job_settings.guide_strength > 0 and
                     (self.job_settings.flow_lines or guided.has_flow_guides(source_mesh)))
@@ -876,6 +939,26 @@ class FEATURE_OT_run(bpy.types.Operator):
         return {"FINISHED"}
 
     def modal(self, context, event):
+        picker = getattr(self, "_picker", None)
+        if picker is not None:
+            if (mirror_picker.active is not picker or context.active_object != picker.obj
+                    or picker.area.type != "VIEW_3D" or event.type in {"ESC", "RIGHTMOUSE"}):
+                self.cleanup(context)
+                return {"CANCELLED"}
+            if event.type in {"MOUSEMOVE", "LEFTMOUSE"} and not event.alt:
+                direction = picker.hit(event)
+                if picker.hover != direction:
+                    picker.hover = direction
+                    picker.area.tag_redraw()
+                if event.type == "LEFTMOUSE":
+                    if event.value == "PRESS" and direction:
+                        mirror_picker.close()
+                        self._picker = None
+                        self._already_modal = True
+                        self.mirror_direction = direction
+                        return self.execute(context)
+                    return {"RUNNING_MODAL"}
+            return {"PASS_THROUGH"}
         if event.type == "ESC":
             self.cleanup(context)
             return {"CANCELLED"}
@@ -908,6 +991,10 @@ class FEATURE_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        if mirror_picker.active is not None:
+            layout.label(text="Click the mirror source side")
+            layout.label(text="Esc to cancel")
+            return
         if _running_job is not None:
             layout.progress(
                 factor=_running_job.fraction, type="BAR", text=_running_job.label
@@ -919,7 +1006,9 @@ class FEATURE_PT_panel(bpy.types.Panel):
             layout.label(text="Select a mesh to remesh.")
             return
         settings = context.scene.feature_remesh_settings
-        layout.operator(
+        action = layout.row()
+        action.operator_context = "INVOKE_REGION_WIN"
+        action.operator(
             "object.feature_remesh", text="<<  REMESH IT  >>"
         ).editor = False
         layout.separator()
@@ -940,12 +1029,7 @@ class FEATURE_PT_panel(bpy.types.Panel):
         edges.prop(settings, "cap_frame")
         misc = layout.box()
         misc.label(text="Misc")
-        misc.label(text="Symmetry")
-        row = misc.row(align=True)
-        for axis in "xyz":
-            row.prop(settings, "symmetry_" + axis, toggle=True)
-        if sum((settings.symmetry_x, settings.symmetry_y, settings.symmetry_z)) == 1:
-            misc.prop(settings, "mirror_one_side")
+        misc.prop(settings, "mirror")
         misc.prop(settings, "hide_input")
         misc.operator("scene.feature_remesh_reset")
         misc.operator("object.feature_face_sets_to_materials")
@@ -973,6 +1057,7 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    bpy.app.handlers.load_pre.append(mirror_picker.close)
     bpy.types.Scene.feature_remesh_target = IntProperty(
         name="Quad Count",
         default=5000,
@@ -993,6 +1078,8 @@ def register():
 
 
 def unregister():
+    mirror_picker.close()
+    bpy.app.handlers.load_pre.remove(mirror_picker.close)
     del bpy.types.Object.feature_remesh_flow_curve
     del bpy.types.Scene.feature_remesh_target
     del bpy.types.Scene.feature_remesh_settings

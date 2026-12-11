@@ -150,7 +150,158 @@ def check_corner_spacing():
         bpy.data.meshes.remove(mesh)
 
 
+def check_fragmented_face_sets():
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=5)
+    obj = bpy.context.object
+    source = obj.data
+    z = mesh_values(source.polygons, "center", np.float32, 3)[:, 2]
+    labels = np.where(z > 0.13, 2, 1).astype(np.int32)
+    speckles = np.arange(0, len(labels), 7)
+    labels[speckles] = np.arange(3, len(speckles) + 3)
+    layer = source.attributes.new(".sculpt_face_set", "INT", "FACE")
+    layer.data.foreach_set("value", labels)
+    bpy.context.scene.feature_remesh_target = 1000
+    assert bpy.ops.object.feature_remesh() == {"FINISHED"}
+    result = obj.data
+    assert result["b_remesh_loop_result"].startswith("Face Set Flow")
+    assert topology(source) == topology(result)
+    assert abs(len(result.polygons) - 1000) <= 25
+    assert all(len(p.vertices) == 4 for p in result.polygons)
+    assert set(mesh_values(result.attributes[layer.name].data, "value", np.int32)) == {1, 2}
+    assert np.array_equal(mesh_values(layer.data, "value", np.int32), labels)
+    print("Fragmented face sets guide flow within the target budget")
+
+
+def check_collinear_border():
+    from feature_remesh.detail import build, retriangulate_flat_slivers
+    from feature_remesh import marked
+    from feature_remesh.surface import indexed_mesh
+
+    # Two consecutive painted edges lie on top of the interior diagonal.
+    points = np.array([(0, 0, 1), (1, 0, 1), (2, 0, 1), (1, 1, 1)], dtype=float)
+    faces = np.array([(0, 1, 2), (0, 2, 3)], dtype=np.int32)
+    borders = np.array([(0, 1), (1, 2)], dtype=np.int32)
+    assert np.array_equal(retriangulate_flat_slivers(points, faces, np.vstack((borders, (0, 2)))), faces)
+    proxy = indexed_mesh("Straight painted border", points, faces)
+    try:
+        marked.write_labels(proxy, borders, np.array([1, 2], dtype=np.int32))
+        grid = build(proxy, 6, region_rows=True)
+        try:
+            cells = mesh_values(grid.loops, "vertex_index", np.int32).reshape(-1, 4)
+            xyz = mesh_values(grid.vertices, "co", np.float32, 3)
+            sides = np.roll(xyz[cells], -1, axis=1) - xyz[cells]
+            assert (np.cross(np.roll(sides, 1, axis=1), sides)[:, :, 2] > 0).all()
+            pairs, labels = marked.marked_edges(grid)
+            assert np.array_equal(np.sort(labels), [1, 1, 2, 2])
+            assert np.all(xyz[pairs][:, :, 1] == 0)
+            assert np.isclose(mesh_values(grid.polygons, "area", np.float32).sum(), 1)
+        finally:
+            bpy.data.meshes.remove(grid)
+    finally:
+        bpy.data.meshes.remove(proxy)
+
+
+def check_tracked_corner_fit():
+    y, x = np.indices((9, 9), dtype=np.float32)
+    points = np.column_stack((0.2 * x.ravel(), y.ravel(), np.zeros(x.size))).astype(np.float32)
+    ids = np.arange(x.size, dtype=np.int32).reshape(x.shape)
+    cells = np.stack((ids[:-1, :-1], ids[:-1, 1:], ids[1:, 1:], ids[1:, :-1]), axis=-1).reshape(-1, 4)
+    center = ids[4, 4]
+    wall_x = points[center, 0] + 1.03
+
+    class Sheets:
+        def walk(self, points, seeds):
+            result = points.copy()
+            result[seeds == center, 0] = wall_x
+            result[seeds != center, 2] = 0
+            return result, seeds.copy()
+
+    original = points.copy()
+    triangles = ids.ravel().copy()
+    tracker = Sheets()
+    straight = planner.bounded_move(points, tracker.walk(points, triangles)[0], cells)
+    assert wall_x - straight[center, 0] > 0.75
+    fixed = ids[:, 1]
+    assert not planner.refit_patch_neighborhoods(points, cells, tracker, triangles, np.r_[fixed, center], 1, [center])
+    assert np.array_equal(points, original)
+    assert planner.refit_patch_neighborhoods(points, cells, tracker, triangles, fixed, 1, [center])
+    assert np.array_equal(points[fixed], original[fixed])
+    assert np.array_equal(triangles, ids.ravel())
+    assert np.linalg.norm(points - tracker.walk(points, triangles)[0], axis=1).max() <= 0.75
+    sides = np.roll(points[cells], -1, axis=1) - points[cells]
+    assert (np.cross(np.roll(sides, 1, axis=1), sides)[:, :, 2] > 0).all()
+
+
+def check_shared_panel_curves():
+    from feature_remesh.panel_curves import shared_curves
+
+    # Three dense borders join at the origin. Each chain occurs exactly
+    # once, regardless of the order or winding of the source edges.
+    xyz = [[0, 0, 0]]
+    edges, sides = [], []
+    for side, direction in enumerate(((1, 0), (-1, 1), (-1, -1))):
+        previous = 0
+        for t in np.linspace(.025, 2, 80):
+            xyz.append([t * direction[0], t * direction[1], 0])
+            end = len(xyz) - 1
+            edges.append((end, previous) if end % 2 else (previous, end))
+            sides.append(((1, 2), (2, 3), (1, 3))[side])
+            previous = end
+    xyz = np.asarray(xyz)
+    order = np.random.default_rng(9).permutation(len(edges))
+    joints, curves = shared_curves(xyz, np.asarray(edges)[order], np.asarray(sides)[order], .2, {40})
+    assert set(joints) == {0, 40, 80, 160, 240}
+    assert len(curves) == 3
+    for lines in curves.values():
+        assert 2 <= len(lines) <= 8
+        assert any(np.array_equal(p, xyz[0]) for line in lines for p in line)
+    assert any(np.array_equal(p, xyz[40]) for line in curves[1, 2] for p in line)
+
+
+def check_mirrored_panel_budget():
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=64, ring_count=32)
+    obj = bpy.context.object
+    source = obj.data
+    centers = mesh_values(source.polygons, "center", np.float32, 3)
+    labels = 1 + ((centers[:, 2] + 1) * 6).astype(np.int32)
+    # More painted borders on -X. A one-sided copy should use that side's
+    # groups and reflect its UVs, including when the whole mesh is at budget.
+    labels[centers[:, 0] > 0] = 99
+    source.attributes.new(".sculpt_face_set", "INT", "FACE").data.foreach_set("value", labels)
+    scene = bpy.context.scene
+    settings = scene.feature_remesh_settings
+    settings.face_set_loops = settings.symmetry_x = settings.mirror_one_side = True
+    settings.materials = False
+    scene.feature_remesh_target = len(labels)
+    assert bpy.ops.object.feature_remesh() == {"FINISHED"}
+    out = obj.data
+    assert out["b_remesh_mirror_source"] == "−X"
+    assert out["b_remesh_loop_result"].startswith("Shared panel curves")
+    assert topology(out) == topology(source)
+    xyz = mesh_values(out.vertices, "co", np.float32, 3)
+    a, b = np.split(mesh_values(out.loops, "vertex_index", np.int32).reshape(-1, 4), 2)
+    assert np.array_equal(xyz[a] * [-1, 1, 1], xyz[b[:, ::-1]])
+    groups = mesh_values(out.attributes[".sculpt_face_set"].data, "value", np.int32)
+    assert len(groups) == 2 * len(a) and abs(len(groups) - len(labels)) <= .025 * len(labels)
+    assert 99 not in groups and np.array_equal(*np.split(groups, 2))
+    left, right = np.split(mesh_values(out.uv_layers.active.uv, "vector", np.float32, 2).reshape(-1, 4, 2), 2)
+    assert np.allclose(left, right[:, ::-1], atol=1e-4)
+
+    # A viewport click overrides the old automatic preference for the
+    # more heavily painted half, even when only one ID is present there.
+    obj.data = source
+    obj.feature_remesh_surface = None
+    assert bpy.ops.object.feature_remesh(mirror_direction=1) == {"FINISHED"}
+    assert obj.data["b_remesh_mirror_source"] == "+X"
+    assert np.all(mesh_values(obj.data.attributes[".sculpt_face_set"].data, "value", np.int32) == 99)
+
+
 if __name__ == "__main__":
     run()
     check_junctions()
     check_corner_spacing()
+    check_fragmented_face_sets()
+    check_collinear_border()
+    check_tracked_corner_fit()
+    check_shared_panel_curves()
+    check_mirrored_panel_budget()

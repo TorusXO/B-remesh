@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "sculpt_panel_sets"
+version = "0.4.1"
+name = "Sculpt Panel Sets"
+tagline = "Pick sculpted panels, rounded bevels and grooves as Face Sets"
+maintainer = "Sculpt Panel Sets contributors"
+type = "add-on"
+blender_version_min = "5.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Sculpt"]
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc"]

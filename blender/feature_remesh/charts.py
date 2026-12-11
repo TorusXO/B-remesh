@@ -1002,7 +1002,7 @@ def build_cage(source, options, target, engine):
 def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hit=None, tracked=None, mirror_source=None):
     """Sample the final grid from the detailed mesh, including UV seams and paint."""
     source.calc_loop_triangles()
-    if face_tree is None:
+    if face_tree is None and tracked is None:
         triangles = list(source.loop_triangles)
         points = [v.co.copy() for v in source.vertices]
         tree = BVHTree.FromPolygons(

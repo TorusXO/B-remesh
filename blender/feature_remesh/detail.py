@@ -1,6 +1,7 @@
 """Create a dense quad grid on a topology-preserving triangle approximation."""
 
 import numpy as np
+from mathutils import Vector
 
 
 def unit(vectors):
@@ -174,7 +175,63 @@ def extend_panel_pairs(chosen, order, used, left, right, score, normal_cosine, l
     return selected[keep].tolist() + added
 
 
-def build(proxy, target, contour_source=None, *, split_long=True, region_rows=False):
+def retriangulate_flat_slivers(xyz, tri, protected):
+    """Split the neighboring triangle at a collinear midpoint, keeping marked sides."""
+    from .planner import edge_keys
+
+    p = xyz[tri]
+    sides = np.roll(p, -1, axis=1) - p
+    lengths = (sides * sides).sum(axis=2)
+    longest = lengths.argmax(axis=1)
+    span2 = lengths.max(axis=1)
+    twice_area = np.linalg.norm(np.cross(sides[:, 0], sides[:, 1]), axis=1)
+    # Source positions pass through a float32 normalization before pairing.
+    # Bound any change by both coordinate roundoff and the local edge length.
+    roundoff = 4 * np.finfo(np.float32).eps * np.abs(p).max(axis=(1, 2))
+    flat = np.flatnonzero((span2 > 0) & (twice_area <= np.minimum(
+        roundoff * np.sqrt(span2), 1e-4 * span2
+    )))
+    if not len(flat):
+        return tri
+    keys = edge_keys(tri, np.roll(tri, -1, axis=1)).ravel()
+    order = np.argsort(keys)
+    sorted_keys = keys[order]
+    locked = set(edge_keys(*protected.T))
+    used_faces, inserted = set(), set()
+    tri = tri.copy()
+    for face in flat:
+        side = longest[face]
+        key = keys[3 * face + side]
+        if face in used_faces or key in locked:
+            continue
+        start, end = sorted_keys.searchsorted(key), sorted_keys.searchsorted(key, side="right")
+        if end - start != 2:
+            continue
+        first, second = order[start:end]
+        other, k = divmod(second if first // 3 == face else first, 3)
+        if other in used_faces:
+            continue
+        a, b, tip = np.roll(tri[other], -k)
+        mid = tri[face, (side + 2) % 3]
+        if tri[face, side] != b or tri[face, (side + 1) % 3] != a or mid == tip:
+            continue
+        diagonal = edge_keys(mid, tip)
+        i = sorted_keys.searchsorted(diagonal)
+        if diagonal in inserted or (i < len(keys) and sorted_keys[i] == diagonal):
+            continue
+        normal = np.cross(xyz[b] - xyz[a], xyz[tip] - xyz[a])
+        n1 = np.cross(xyz[mid] - xyz[a], xyz[tip] - xyz[a])
+        n2 = np.cross(xyz[b] - xyz[mid], xyz[tip] - xyz[mid])
+        if min(n1 @ normal, n2 @ normal) <= 0:
+            continue
+        tri[face], tri[other] = (a, mid, tip), (mid, b, tip)
+        used_faces.update((face, other))
+        inserted.add(diagonal)
+    return tri
+
+
+def build(proxy, target, contour_source=None, *, split_long=True, region_rows=False,
+          painted=None, panel_parents=None):
     from .surface import indexed_mesh, mesh_values, SHELL_ANCHOR
 
     xyz = mesh_values(proxy.vertices, "co", np.float32, 3).astype(np.float64)
@@ -182,6 +239,8 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
     from . import marked
     from .planner import edge_keys
     protected, parents = marked.marked_edges(proxy)
+    if len(protected):
+        tri = retriangulate_flat_slivers(xyz, tri, protected)
     if contour_source is not None and split_long and not len(protected):
         xyz, tri = space_long_triangles(xyz, tri)
     tail = np.roll(tri, -1, axis=1)
@@ -200,6 +259,11 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
     )
     fixed_edges = np.isin(edge_keys(*shared.T), edge_keys(*protected.T))
     guides = fixed_edges & region_rows
+    if painted is not None:
+        tree, to_source, labels = painted
+        centers = xyz[tri].mean(axis=1)
+        patch = labels[[tree.find_nearest(to_source @ Vector(p))[2] for p in centers]]
+        guides |= patch[left] != patch[right]
     align, cosine, outlines = pair_score(xyz, tri, left, right, shared, contour_source, guides)
     edges = np.roll(xyz[rings], -1, axis=1) - xyz[rings]
     turns = np.cross(np.roll(edges, 1, axis=1), edges)
@@ -284,6 +348,13 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
         start += len(faces)
     points, cells = np.concatenate(points), np.concatenate(cells)
     mesh = indexed_mesh("Dense field-aligned quads", points, cells)
+    if panel_parents is not None:
+        # Protected borders prevent pairing across panels. All children of a
+        # pair therefore inherit the same panel as its first triangle.
+        face_parents = np.r_[np.repeat(panel_parents[~used], 3),
+                             np.repeat(panel_parents[left[np.asarray(chosen, dtype=int)]], 4)]
+        mesh.attributes.new(".b_remesh_panel_parent", "INT", "FACE").data.foreach_set(
+            "value", face_parents)
     anchors = proxy.attributes.get(SHELL_ANCHOR)
     if anchors is not None:
         # Old vertices seed each connected output shell. New panel interiors,

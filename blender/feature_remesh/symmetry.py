@@ -11,10 +11,14 @@ from . import detail, planner, progress
 from .guided import values
 
 
-def positive_half(proxy, axis, side=1, *, tolerance=1e-5):
+def positive_half(proxy, axis, side=1, *, tolerance=1e-5, polygon_layer=None):
     bm = bmesh.new()
     try:
         bm.from_mesh(proxy)
+        if polygon_layer is not None:
+            parent = bm.faces.layers.int.get(polygon_layer) or bm.faces.layers.int.new(polygon_layer)
+            for face in bm.faces:
+                face[parent] = face.index
         normal = Vector((0, 0, 0))
         normal[axis] = side
         bmesh.ops.bisect_plane(
@@ -46,6 +50,10 @@ def source_half_topology(mesh, axis, side, tolerance, library):
         signature = indexed_topology(half, library)[0]
     finally:
         bpy.data.meshes.remove(half)
+    return signature, doubled_topology(signature)
+
+
+def doubled_topology(signature):
     doubled = Counter()
     for (euler, boundaries), count in signature.items():
         # Gluing two copies along boundary circles doubles Euler characteristic.
@@ -54,10 +62,10 @@ def source_half_topology(mesh, axis, side, tolerance, library):
             doubled[2 * euler, 0] += count
         else:
             doubled[euler, 0] += 2 * count
-    return signature, doubled
+    return doubled
 
 
-def reflected(half, axis, spacing, marks=None):
+def reflected(half, axis, spacing, marks=None, *, side=1):
     from .surface import indexed_mesh
 
     xyz = values(half.vertices, "co", np.float32, 3)
@@ -71,7 +79,7 @@ def reflected(half, axis, spacing, marks=None):
             f"The fitted mirror seam moved {np.abs(xyz[seam, axis]).max() / spacing:.2f} edge lengths from the plane."
         )
     xyz[seam, axis] = 0
-    if (xyz[~seam, axis] * (marks.side if marks else 1) <= 0).any():
+    if (xyz[~seam, axis] * (marks.side if marks else side) <= 0).any():
         raise ValueError("An interior row crossed the symmetry plane.")
     sides = np.roll(xyz[cells], -1, axis=1) - xyz[cells]
     turns = np.cross(np.roll(sides, 1, axis=1), sides)
@@ -261,12 +269,13 @@ def solve(
     *,
     marks=None,
     contours=True,
+    side=1,
 ):
     from mathutils.bvhtree import BVHTree
 
     from .surface import indexed_topology, match_shells, repair_geometry, source_sampler
 
-    side = marks.side if marks else 1
+    side = marks.side if marks else side
     half = positive_half(proxy, axis, side)
     try:
         cage = detail.build(
@@ -352,7 +361,7 @@ def solve(
             grid.vertices.foreach_set("co", xyz.ravel())
             grid.update()
             progress.report(0.78, "Reflecting quad rows across the symmetry plane")
-            return reflected(grid, axis, spacing, marks), half_signature
+            return reflected(grid, axis, spacing, marks, side=side), half_signature
         finally:
             bpy.data.meshes.remove(grid)
     finally:

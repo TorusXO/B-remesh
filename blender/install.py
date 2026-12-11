@@ -27,6 +27,8 @@ for filename in (
     "charts.py",
     "regions.py",
     "face_set_loops.py",
+    "mirror_picker.py",
+    "panel_curves.py",
     "patch_layout.py",
     "surface_worker.py",
     "surface.py",

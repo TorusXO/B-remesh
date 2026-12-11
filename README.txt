@@ -88,7 +88,21 @@ each border between junctions together. Tapered three-sided regions
 drop columns toward their tips. Small repeated
 stair steps in the paint can be rounded at the requested quad spacing.
 Material conversion is optional. When Use Materials is enabled, material
-borders also divide patches. The status message identifies a switch to the
+borders also divide patches. Very fragmented face sets, such as sets
+initialized by normals on a detailed sculpt, are merged at the requested
+quad spacing. The remaining borders guide flow and the status reports
+how many undersized patches were merged on the remesh. For closed sculpts
+with more than four painted border edges per requested quad, Face Set Loops
+can fit a shared curve between neighboring panels. It merges islands smaller
+than one target quad in area, anchors explicit edge marks, then projects
+the quads back onto the input surface. The result reports the retained
+face-set count. With Mirror enabled, dense face-set borders are planned on
+the half selected in the viewport. The solver
+welds matching rows at the mirror plane and copies face sets from the
+planning side. Quad Count applies to the whole object. Shared panel curves
+use Adapt Quad Count with flow guides, vertex-color density and material
+constraints turned off. The status
+message identifies a switch to the
 standard solver when a patch cannot fit the budget or shape, or other
 active constraints require it.
 The sidebar provides automatic flow without a curve picker, edge editing tools
@@ -219,15 +233,17 @@ Plan Quad Rows, Adapt Quad Count and Detect Hard Edges by angle. For unmarked
 surfaces, the contour route starts at 1,024 quads and requires more than two
 input triangles per target quad. With one symmetry axis on, it also accepts
 an input with at least half as many polygons as the target. On closed
-surfaces the solver builds the positive half, reflects the rows about the
+surfaces the solver builds the chosen half, reflects the rows about the
 selected local object axis, and welds the seam. The origin must lie on the
 intended mirror plane. The result must preserve the source shell topology
 and stay within one target edge length at its vertices. If a mirror pair
 misses that tolerance, the solver tries moving the pair together while
 keeping the seam welded and checking nearby quads for folds.
 
-Turn on Mirror One Side to copy the fitted half's geometry across the plane
-on an asymmetric sculpt. The one-edge distance limit then applies to the
+Turn on Mirror and click Remesh to see six handles at the object origin.
+Click +X, -X, +Y, -Y, +Z or -Z to select the local axis and the side to
+keep. The job starts on that click. Esc or right-click cancels the picker.
+The one-edge distance limit applies to the
 planning half and the seam. Detail on the opposite half takes the mirrored
 shape. When the sides differ in topology, the solver checks the cage against
 the original planning half and its reflection. Islands and holes unique to
@@ -241,10 +257,9 @@ A Hard Ops Mark can carry sharp, UV seam, crease and bevel weight on the
 same edge. When Plan Quad Rows builds a marked cage, it locks those paths
 during simplification and carries their values to each child edge. The
 output must cover each source segment. A single symmetry axis mirrors the
-marked rows on a closed surface. Mirror One Side takes the marks on the
-more heavily marked half, clips crossing edges at the mirror plane and
-reflects their flags and weights. With Mirror One Side disabled, marks on
-opposite sides must have matching mirrored edges. Protecting a dense network
+marked rows on a closed surface. Mirror takes the marks on the chosen
+half, clips crossing edges at the mirror plane and reflects their flags
+and weights. Protecting a dense network
 can require a higher quad count. Explicit flow guides, painted density and multiple symmetry
 axes continue to use their own solve routes.
 

@@ -10,6 +10,8 @@ B-remesh retopologizes Blender meshes into quads. It follows shape contours to p
 
 The add-on finds the default engine installation in `%LOCALAPPDATA%\Programs\B-remesh`. Use the add-on preferences to point to a different engine installation. The release is an early Windows test build verified with Blender 5.2.5. The setup is unsigned.
 
+The release also includes [Sculpt Panel Sets](sculpt_panel_sets/README.md), a standalone Blender 5.2+ extension. Install its ZIP separately with **Install from Disk**. Use **Panel Sets** in Sculpt Mode to create or refine Face Sets, then enable **Face Set Loops** in B-remesh to guide the quad layout.
+
 To remove the engine, close Blender and the standalone editor, then remove the `B-remesh` folder under `%LOCALAPPDATA%\Programs`. Remove the add-on separately in Blender Preferences.
 
 For feedback, [open an issue](https://github.com/TorusXO/B-remesh/issues) with your Blender version, input face count, quad target, and steps to reproduce the issue. Only attach a mesh you have permission to share.
