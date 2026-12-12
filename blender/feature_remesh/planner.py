@@ -1099,13 +1099,32 @@ def generate(
         raise
 
 
-def improve_stretched(mesh, tracker, triangles, *, fixed_boundary=False):
+def improve_stretched(
+    mesh, tracker, triangles, *, fixed_boundary=False, mirror_axis=None
+):
     """Redistribute vertices in stretched one-rings, preserving rails and corner signs."""
     xyz = values(mesh.vertices, "co", np.float32, 3)
     cells = values(mesh.loops, "vertex_index", np.int32).reshape(-1, 4)
     edges = values(mesh.edges, "vertices", np.int32, 2)
-    rail = values(mesh.attributes["b_remesh_feature_rail"].data, "value", np.bool_)
-    uses = np.bincount(values(mesh.loops, "edge_index", np.int32), minlength=len(edges))
+    edge_ids = values(mesh.loops, "edge_index", np.int32).reshape(-1, 4)
+    uses = np.bincount(edge_ids.ravel(), minlength=len(edges))
+    if mirror_axis is None:
+        rail = values(mesh.attributes["b_remesh_feature_rail"].data, "value", np.bool_)
+    else:
+        from .marked import LAYER
+
+        attr = mesh.attributes.get(LAYER)
+        rail = (
+            values(attr.data, "value", np.int32) > 0
+            if attr
+            else np.zeros(len(edges), bool)
+        )
+        face_normals = values(mesh.polygons, "normal", np.float32, 3)
+        total = np.zeros((len(edges), 3))
+        np.add.at(total, edge_ids.ravel(), np.repeat(face_normals, 4, axis=0))
+        rail |= (uses == 2) & (
+            np.linalg.norm(total, axis=1) < 2 * np.cos(np.deg2rad(20))
+        )
     rails = edges[rail | (uses != 2)]
     # Around straight rail points only the longitudinal coordinate is free.
     starts, ends = rails.ravel(), rails[:, ::-1].ravel()
@@ -1120,6 +1139,25 @@ def improve_stretched(mesh, tracker, triangles, *, fixed_boundary=False):
     free[slides[straight]] = True
     if fixed_boundary:
         free[edges[uses != 2]] = False
+    if mirror_axis is not None:
+        boundary = np.zeros(len(xyz), bool)
+        boundary[edges[uses == 1]] = True
+        band = boundary.copy()
+        for _ in range(2):
+            band[cells[band[cells].any(axis=1)]] = True
+        free &= band
+        free[rails] = False
+        sliding = slides[straight & boundary[slides]]
+        free[sliding] = True
+        free[edges[rail]] = False
+        # Reserve disjoint intervals on the original cut. A seam sample can
+        # improve spacing without passing a neighbor or rounding a corner.
+        reference = xyz.copy()
+        segments = np.zeros((len(xyz), 2, 3), np.float32)
+        segments[slides] = xyz[adjacent] - xyz[slides, None]
+        selected_side = np.sign(
+            xyz[np.argmax(np.abs(xyz[:, mirror_axis])), mirror_axis]
+        )
     tangent = np.zeros_like(xyz)
     tangent[slides] = unit(sides[:, 1] - sides[:, 0])
     corner_ids = np.argsort(cells.ravel(), kind="stable")
@@ -1214,6 +1252,26 @@ def improve_stretched(mesh, tracker, triangles, *, fixed_boundary=False):
                 :, None
             ] * tangent[vs[on_rail]]
             fit, ids = tracker.walk(src + step, triangles[vs])
+            if mirror_axis is not None and np.any(boundary[vs]):
+                on_cut = boundary[vs]
+                cut_ids = vs[on_cut]
+                delta = segments[cut_ids]
+                goal = src[on_cut] + step[on_cut] - reference[cut_ids]
+                t = np.clip(
+                    np.einsum("ij,ikj->ik", goal, delta)
+                    / np.maximum((delta**2).sum(axis=2), 1e-30),
+                    0,
+                    0.48,
+                )
+                offsets_on_cut = t[:, :, None] * delta
+                nearest = np.linalg.norm(offsets_on_cut - goal[:, None], axis=2).argmin(
+                    axis=1
+                )
+                fit[on_cut] = (
+                    reference[cut_ids]
+                    + offsets_on_cut[np.arange(len(cut_ids)), nearest]
+                )
+                ids[on_cut] = triangles[cut_ids]
             trial[np.arange(len(face)), corner] = fit[owner]
             quality = shape(trial, normals[face], severe)
             scores = (
@@ -1224,6 +1282,8 @@ def improve_stretched(mesh, tracker, triangles, *, fixed_boundary=False):
             accept = (scores > best + 1e-5) & (
                 np.minimum.reduceat(quality, offsets[:-1]) > 0
             )
+            if mirror_axis is not None:
+                accept &= boundary[vs] | (fit[:, mirror_axis] * selected_side > 0)
             best[accept] = scores[accept]
             xyz[vs[accept]] = fit[accept]
             triangles[vs[accept]] = ids[accept]
@@ -1240,4 +1300,5 @@ def improve_stretched(mesh, tracker, triangles, *, fixed_boundary=False):
         )
     mesh.vertices.foreach_set("co", xyz.ravel())
     mesh.update()
-    mesh.attributes["b_remesh_source_triangle"].data.foreach_set("value", triangles)
+    if mirror_axis is None:
+        mesh.attributes["b_remesh_source_triangle"].data.foreach_set("value", triangles)

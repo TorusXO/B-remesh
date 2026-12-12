@@ -296,6 +296,31 @@ def commit_mesh(context, source, mesh, replace_input, reference=None, signature=
             obj.name = source.name + " • Remesh"
             context.collection.objects.link(obj)
     old = obj.data
+    if old != mesh:
+        transfer_surface = reference or source.data
+        previous_transfer = obj.feature_remesh_transfer_surface
+        # Repeated in-place remeshes can change the geometric/weight reference.
+        # Keep the painted original and its object-linked material slots together.
+        if obj == source and obj.feature_remesh_appearance_surface is None:
+            appearance = previous_transfer or source.feature_remesh_surface or transfer_surface
+            if previous_transfer:
+                overrides = [(s.index, s.material) for s in obj.feature_remesh_transfer_overrides]
+            else:
+                overrides = [(i, s.material) for i, s in enumerate(obj.material_slots) if s.link == "OBJECT"]
+            for index, material in overrides:
+                slot = obj.feature_remesh_appearance_overrides.add()
+                slot.index, slot.material = index, material
+            obj.feature_remesh_appearance_surface = appearance
+        if transfer_surface != previous_transfer or transfer_surface == source.data:
+            overrides = [(i, slot.material) for i, slot in enumerate(source.material_slots)
+                         if slot.link == "OBJECT"]
+            obj.feature_remesh_transfer_overrides.clear()
+            for index, material in overrides:
+                slot = obj.feature_remesh_transfer_overrides.add()
+                slot.index, slot.material = index, material
+            obj.feature_remesh_transfer_surface = transfer_surface
+            if previous_transfer is not None and previous_transfer.users == 0:
+                bpy.data.meshes.remove(previous_transfer)
     previous_reference = obj.feature_remesh_surface
     obj.feature_remesh_surface = reference
     obj.feature_remesh_signature = signature

@@ -27,7 +27,7 @@ class RemeshJob:
         )
         config = {
             "mesh": surface.name,
-            "groups": [group.name for group in operator.source.vertex_groups],
+            "cage_cache": str(Path(bpy.app.tempdir) / "b-remesh-cages") if bpy.app.tempdir else None,
             "settings": {
                 key: value
                 for key, value in vars(operator.job_settings).items()
@@ -133,8 +133,6 @@ def solve(folder):
     obj.matrix_world = Matrix(config["matrix"])
     bpy.context.view_layer.objects.active = obj
     obj.select_set(True)
-    for name in config["groups"]:
-        obj.vertex_groups.new(name=name)
     settings = bpy.context.scene.feature_remesh_settings
     for name, value in config["settings"].items():
         setattr(settings, name, value)
@@ -142,6 +140,7 @@ def solve(folder):
     bpy.context.scene.feature_remesh_target = config["target"]
     # A parent transform can contribute shear that a standalone object cannot store.
     addon.progress.world_basis = Matrix(config["matrix"]).to_3x3()
+    addon.progress.cage_cache = config.get("cage_cache")
     addon.progress.flow_lines = config.get("flow_lines", [])
     with (folder / "progress.jsonl").open("a", encoding="utf-8", buffering=1) as stream:
 

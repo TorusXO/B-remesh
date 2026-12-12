@@ -52,13 +52,23 @@ def merge_unresolvable_sets(mesh, target, *, over_budget=False):
         mesh_values(mesh.polygons, "loop_total", np.int32),
     )
     left, right = face_index[corners[offsets[counts == 2, None] + [0, 1]]].T
+    regions, merged = merged_regions(mesh, target, labels, left, right, over_budget=over_budget)
+    if not merged:
+        return None, 0
+    work = mesh.copy()
+    work.attributes[layer.name].data.foreach_set("value", regions)
+    return work, merged
+
+
+def merged_regions(mesh, target, labels, left, right, *, over_budget):
+    """Return labels for the panel solve without copying the rest of the mesh."""
     same = labels[left] == labels[right]
     roots = connected_faces(len(labels), left[same], right[same])
     owners, patch = np.unique(roots, return_inverse=True)
     area = np.bincount(patch, weights=mesh_values(mesh.polygons, "area", np.float32))
     small = area < (1 if over_budget else 8) * area.sum() / target
     if not small.any():
-        return None, 0
+        return labels, 0
 
     # Flood from resolvable patches, favoring larger neighboring patches
     # when fronts meet.
@@ -91,12 +101,10 @@ def merge_unresolvable_sets(mesh, target, *, over_budget=False):
         assignment[pending] = preferred[clusters[pending]]
     merged = assignment != priority
     if not merged.any():
-        return None, 0
+        return labels, 0
     mapped = labels[owners].copy()
     mapped[merged] = mapped[order[assignment[merged]]]
-    work = mesh.copy()
-    work.attributes[layer.name].data.foreach_set("value", mapped[patch])
-    return work, int(merged.sum())
+    return mapped[patch], int(merged.sum())
 
 
 def rims(faces, *, tessellated=False):

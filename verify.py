@@ -39,6 +39,37 @@ def verify_direction_field():
 verify_direction_field()
 
 
+def verify_quad_coarsening():
+    coarsen = ctypes.CDLL(str(exe.with_name("BRemeshField.dll"))).bremesh_coarsen_quads
+    coarsen.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    # Shuffle faces and rotate their corners so no index order identifies the parent.
+    faces = [(8, 7, 4, 5), (3, 0, 1, 4), (3, 4, 7, 6), (1, 2, 5, 4)]
+    verts = (ctypes.c_int * 16)(*(v for face in faces for v in face))
+    edges = {}
+    ids = []
+    for face in faces:
+        for a, b in zip(face, face[1:] + face[:1]):
+            ids.append(edges.setdefault(tuple(sorted((a, b))), len(edges)))
+    ids = (ctypes.c_int * 16)(*ids)
+    xyz = (ctypes.c_float * 27)(*(c for y in range(3) for x in range(3) for c in (x, y, 0)))
+    parent = (ctypes.c_int * 4)()
+    def run():
+        return coarsen(xyz, 9, verts, ids, len(edges), 4, parent)
+    assert run() == 1
+    ring = list(parent)
+    index = ring.index(0)
+    assert ring[index:] + ring[:index] == [0, 2, 8, 6]
+    xyz[3 * 4 + 2] = .5
+    assert run() == 0, "A raised center must survive coarsening"
+    xyz[3 * 4 + 2] = 0
+    xyz[3 * 1 + 2] = .5
+    assert run() == 0, "A bent open border must survive coarsening"
+
+
+verify_quad_coarsening()
+
+
 def faces(obj):
     return [[int(corner.split("/")[0]) for corner in row.split()[1:]]
             for row in obj.splitlines() if row.startswith("f ")]

@@ -1,7 +1,7 @@
 bl_info = {
     "name": "B-remesh",
     "author": "B-remesh",
-    "version": (0, 25, 0),
+    "version": (0, 26, 0),
     "blender": (4, 2, 0),
     "location": "3D View > Sidebar > B-remesh",
     "category": "Mesh",
@@ -20,6 +20,7 @@ import bmesh
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     IntProperty,
@@ -28,7 +29,7 @@ from bpy.props import (
 )
 
 from .bridge import GUIDE, commit_mesh, result_mesh_from_obj, serialize
-from . import guided, mirror_picker, progress
+from . import diagnostics, guided, mirror_picker, progress, seam_repair, transfer
 from .remesh_worker import RemeshJob
 
 _running_job = None
@@ -62,7 +63,7 @@ def mesh_signature(mesh, has_groups=False):
     values(mesh.polygons, "use_smooth", 1, np.bool_)
     for name in ("use_seam", "use_edge_sharp"):
         values(mesh.edges, name, 1, np.bool_)
-    for name in ("crease_edge", "bevel_weight_edge", GUIDE, guided.FLOW_GUIDE, ".sculpt_face_set", ".sculpt_mask"):
+    for name in ("crease_edge", "bevel_weight_edge", GUIDE, guided.FLOW_GUIDE, ".sculpt_face_set", ".sculpt_mask", ".sps_border_mode"):
         attr = mesh.attributes.get(name)
         if attr is not None:
             if name == "bevel_weight_edge" and not np.any(guided.values(attr.data,"value",np.float32)):
@@ -171,6 +172,12 @@ class FeatureRemeshSettings(bpy.types.PropertyGroup):
     face_set_loops: BoolProperty(
         name="Face Set Loops",
         description="Build surrounding quad rows on both sides of enclosed sculpt face sets",
+        default=False,
+    )
+    fast_panel_cage: BoolProperty(
+        name="Fast Panel Cage",
+        description="Fit shared curves on dense face sets and reduce applied borders in two stages. "
+                    "The quad layout can change. Fit and transfer still use the original surface",
         default=False,
     )
     normals: BoolProperty(
@@ -1026,7 +1033,14 @@ class FEATURE_PT_panel(bpy.types.Panel):
         edges.label(text="Hard edges detected above 45°")
         for prop in ("face_set_loops", "materials", "normals"):
             edges.prop(settings, prop)
+            if prop == "face_set_loops" and settings.face_set_loops:
+                edges.prop(settings, "fast_panel_cage")
         edges.prop(settings, "cap_frame")
+        edges.operator("mesh.feature_select_hotspots", text="Select Crowded Constraints").metric = "CONSTRAINTS"
+        edges.operator("mesh.feature_select_hotspots", text="Select Dense Geometry").metric = "DENSITY"
+        edges.operator("mesh.feature_seam_issues")
+        if obj.mode == "EDIT":
+            edges.operator("mesh.feature_repair_seam")
         misc = layout.box()
         misc.label(text="Misc")
         misc.prop(settings, "mirror")
@@ -1037,6 +1051,7 @@ class FEATURE_PT_panel(bpy.types.Panel):
             misc.operator(
                 "object.feature_archive_previous", text="Archive Previous Results…"
             )
+        transfer.draw(layout, context)
         help_path = Path(__file__).with_name("README.txt")
         if help_path.exists():
             misc.operator("wm.path_open", text="Help").filepath = str(help_path)
@@ -1050,6 +1065,10 @@ classes = (
     FEATURE_OT_archive,
     FEATURE_OT_mark,
     FEATURE_OT_run,
+    diagnostics.FEATURE_OT_select_hotspots,
+    seam_repair.FEATURE_OT_seam_issues,
+    seam_repair.FEATURE_OT_repair_seam,
+    *transfer.classes,
     FEATURE_PT_panel,
 )
 
@@ -1068,6 +1087,10 @@ def register():
     bpy.types.Scene.feature_remesh_settings = PointerProperty(
         type=FeatureRemeshSettings
     )
+    bpy.types.Object.feature_remesh_transfer_overrides = CollectionProperty(type=transfer.SourceMaterialOverride)
+    bpy.types.Object.feature_remesh_appearance_overrides = CollectionProperty(type=transfer.SourceMaterialOverride)
+    bpy.types.Object.feature_remesh_appearance_surface = PointerProperty(type=bpy.types.Mesh)
+    bpy.types.Object.feature_remesh_transfer_surface = PointerProperty(type=bpy.types.Mesh)
     bpy.types.Object.feature_remesh_surface = PointerProperty(type=bpy.types.Mesh)
     bpy.types.Object.feature_remesh_flow_curve = PointerProperty(
         type=bpy.types.Object, poll=lambda owner, obj: obj.type == "CURVE",
@@ -1083,6 +1106,10 @@ def unregister():
     del bpy.types.Object.feature_remesh_flow_curve
     del bpy.types.Scene.feature_remesh_target
     del bpy.types.Scene.feature_remesh_settings
+    del bpy.types.Object.feature_remesh_transfer_overrides
+    del bpy.types.Object.feature_remesh_appearance_overrides
+    del bpy.types.Object.feature_remesh_appearance_surface
+    del bpy.types.Object.feature_remesh_transfer_surface
     del bpy.types.Object.feature_remesh_surface
     del bpy.types.Object.feature_remesh_signature
     del bpy.types.Object.feature_remesh_owner

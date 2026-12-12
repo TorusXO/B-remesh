@@ -999,7 +999,108 @@ def build_cage(source, options, target, engine):
         bm.free()
 
 
-def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hit=None, tracked=None, mirror_source=None):
+def group_indices(source, result):
+    """Deform data uses numeric indices. Resolve their names on each mesh."""
+    src = bpy.data.objects.new("B-remesh source groups", source)
+    dst = bpy.data.objects.new("B-remesh result groups", result)
+    try:
+        direct = {}
+        reflected = {}
+        for group in src.vertex_groups:
+            target = dst.vertex_groups.get(group.name)
+            if target is None:
+                target = dst.vertex_groups.new(name=group.name)
+                target.lock_weight = group.lock_weight
+            direct[group.index] = target.index
+        for group in src.vertex_groups:
+            other = src.vertex_groups.get(bpy.utils.flip_name(group.name))
+            reflected[group.index] = direct[other.index if other else group.index]
+        return direct, reflected
+    finally:
+        bpy.data.objects.remove(dst)
+        bpy.data.objects.remove(src)
+
+
+def tracked_weights(tracker, ids, points):
+    """Match locate() for known source triangles, including degenerate samples."""
+    weights = np.empty((len(ids), 3), np.float64)
+    # mathutils multiplies float32 vector components and accumulates dot
+    # products in double precision. Preserve that order at seams and slivers.
+    def dot(a, b):
+        return (a * b).sum(axis=1, dtype=np.float64)
+
+    for start in range(0, len(ids), 65536):
+        block = slice(start, start + 65536)
+        a, b, c = tracker.xyz[tracker.tris[ids[block]]].transpose(1, 0, 2)
+        u, v, d = b - a, c - a, points[block] - a
+        n = np.cross(u, v)
+        denom = dot(n, n)
+        valid = denom >= 1e-30
+        y = np.zeros_like(denom)
+        z = np.zeros_like(denom)
+        np.divide(dot(np.cross(d, v), n), denom, out=y, where=valid)
+        np.clip(y, 0, 1, out=y)
+        np.divide(dot(np.cross(u, d), n), denom, out=z, where=valid)
+        np.clip(z, 0, 1 - y, out=z)
+        weights[block] = np.column_stack((1 - y - z, y, z))
+    return weights
+
+
+def sample_paint(indices, weights, colors, mask=None):
+    """Blend linear RGBA and mask values with the scalar path's double precision."""
+    from .guided import values
+
+    def apply(old, new, prop, width):
+        data = values(old.data, prop, np.float32, width).reshape(-1, width)
+        out = np.empty((len(indices), width), np.float32)
+        for start in range(0, len(indices), 65536):
+            block = slice(start, start + 65536)
+            ids, w = indices[block], weights[block]
+            total = data[ids[:, 0]] * w[:, 0, None]
+            for k in (1, 2):
+                total += data[ids[:, k]] * w[:, k, None]
+            out[block] = total
+        new.data.foreach_set(prop, out.ravel())
+
+    if mask:
+        apply(*mask, "value", 1)
+    for old, new in colors:
+        apply(old, new, "color", 4)
+
+
+def sample_tracked_corners(source, result, tracker, ids, points, uv, custom_normals,
+                           colors, mirror_source):
+    """Reuse one set of corner samples for every layer, including UV seams."""
+    from .guided import values
+
+    corners = values(source.loop_triangles, "loops", np.int32, 3)[ids]
+    weights = tracked_weights(tracker, ids, points)
+    if colors:
+        sample_paint(corners, weights, colors)
+    # mathutils.Vector casts each weight to float before multiplication.
+    weights = weights.astype(np.float32)
+
+    def interpolate(data, width):
+        src = values(data, "vector", np.float32, width)
+        out = src[corners[:, 0]] * weights[:, 0, None]
+        for i in (1, 2):
+            out += src[corners[:, i]] * weights[:, i, None]
+        return out
+
+    for old, new in uv:
+        new.uv.foreach_set("vector", interpolate(old.uv, 2).ravel())
+    if custom_normals:
+        normals = interpolate(source.corner_normals, 3)
+        if mirror_source is not None:
+            axis, side = mirror_source
+            centers = values(result.polygons, "center", np.float32, 3)
+            normals.reshape(-1, 4, 3)[centers[:, axis] * side < 0, :, axis] *= -1
+        result.normals_split_custom_set([Vector(row).normalized() for row in normals])
+    result.update()
+
+
+def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hit=None,
+                   tracked=None, mirror_source=None, transfer=None, to_source=None):
     """Sample the final grid from the detailed mesh, including UV seams and paint."""
     source.calc_loop_triangles()
     if face_tree is None and tracked is None:
@@ -1036,11 +1137,15 @@ def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hi
         corner_triangles = None
 
     def locate(co, query, vertex, corner=None):
+        if to_source is not None:
+            co, query = to_source @ co, to_source @ query
         if mirror_source is not None:
             axis, side = mirror_source
             if co[axis] * side < 0:
                 co = co.copy()
                 co[axis] *= -1
+                query = query.copy()
+                query[axis] *= -1
         if tracked is None:
             triangle = triangle_at(query, vertex)
         else:
@@ -1061,7 +1166,9 @@ def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hi
     # obtaining RNA handles for UV/color layers, which to_mesh can invalidate.
     if has_groups is None:
         has_groups = any(v.groups for v in source.vertices)
-    if has_groups:
+    if has_groups and transfer != "TEXTURES":
+        direct, reflected = group_indices(source, result)
+        transferred = set(direct.values())
         bm = bmesh.new()
         try:
             bm.from_mesh(result)
@@ -1069,22 +1176,46 @@ def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hi
             for vert in bm.verts:
                 f, weights = locate(vert.co, vert.co, vert.index)
                 values = defaultdict(float)
+                mapping = direct
+                if mirror_source and mirror_source[0] == 0 and vert.co.x * mirror_source[1] < 0:
+                    mapping = reflected
                 for i, w in zip(f.vertices, weights):
                     for group in source.vertices[i].groups:
-                        values[group.group] += w * group.weight
+                        if group.group in mapping:
+                            values[mapping[group.group]] += w * group.weight
                 data = vert[deform]
-                data.clear()
+                for index in list(data.keys()):
+                    if transfer is None or index in transferred:
+                        del data[index]
                 for group, value in values.items():
                     if value > 0:
                         data[group] = value
             bm.to_mesh(result)
         finally:
             bm.free()
-    mask = source.attributes.get(".sculpt_mask")
+    if transfer == "WEIGHTS":
+        result.update()
+        return
+    if transfer == "TEXTURES":
+        for layer in source.uv_layers:
+            if layer.name not in result.uv_layers:
+                added = result.uv_layers.new(name=layer.name, do_init=False)
+                if added is None or added.name != layer.name:
+                    raise ValueError(f"Could not add UV map {layer.name}")
+        if source.uv_layers.active:
+            result.uv_layers.active = result.uv_layers[source.uv_layers.active.name]
+        for layer in source.uv_layers:
+            if layer.active_render:
+                result.uv_layers[layer.name].active_render = True
+    mask = source.attributes.get(".sculpt_mask") if transfer is None else None
     projected_mask = result.attributes.get(".sculpt_mask")
-    colors = [(c, result.color_attributes.get(c.name)) for c in source.color_attributes]
+    colors = [(c, result.color_attributes.get(c.name)) for c in source.color_attributes if transfer is None]
     point_colors = [(a, b) for a, b in colors if b and a.domain == "POINT"]
     corner_colors = [(a, b) for a, b in colors if b and a.domain == "CORNER"]
+    point_mask = (mask, projected_mask) if mask and projected_mask else None
+    uv = [(layer, result.uv_layers[layer.name]) for layer in source.uv_layers]
+    use_normals = source.has_custom_normals and transfer is None
+    need_corners = uv or corner_colors or use_normals or transfer == "TEXTURES"
 
     def color_value(layer, indices, weights):
         return tuple(
@@ -1092,40 +1223,78 @@ def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hi
             for k in range(4)
         )
 
-    if (mask and projected_mask) or point_colors:
+    bulk = (tracked is not None and transfer is None
+            and to_source is None and len(result.loops) >= max(4096, len(source.loops) // 64))
+    if tracked is not None and (need_corners or (bulk and (point_mask or point_colors))):
+        from .guided import values
+        positions = values(result.vertices, "co", np.float32, 3)
+        if mirror_source is not None:
+            axis, side = mirror_source
+            positions[:, axis] = side * np.abs(positions[:, axis])
+    if bulk and (point_mask or point_colors):
+        sample_paint(tracker.tris[vertex_triangles],
+                     tracked_weights(tracker, vertex_triangles, positions), point_colors,
+                     point_mask)
+    elif point_mask or point_colors:
         for vert in result.vertices:
             f, weights = locate(vert.co, vert.co, vert.index)
-            if mask and projected_mask:
+            if point_mask:
                 projected_mask.data[vert.index].value = sum(
                     mask.data[i].value * w for i, w in zip(f.vertices, weights)
                 )
             for a, b in point_colors:
                 b.data[vert.index].color = color_value(a, f.vertices, weights)
-    uv = [(layer, result.uv_layers[layer.name]) for layer in source.uv_layers]
-    custom_normals = (
-        [(0.0, 0.0, 0.0)] * len(result.loops) if source.has_custom_normals else []
-    )
-    if uv or corner_colors or custom_normals:
+    adjusted_faces = 0
+    if need_corners:
         if tracked is not None:
-            from .guided import values
-            positions = values(result.vertices, "co", np.float32, 3)
-            if mirror_source is not None:
-                axis, side = mirror_source
-                positions[:, axis] = side * np.abs(positions[:, axis])
             vertices = values(result.loops, "vertex_index", np.int32).reshape(-1, 4)
             points = positions[vertices]
             queries = points + .0001 * (points.mean(axis=1, keepdims=True) - points)
             _, corner_triangles = tracker.walk(queries, vertex_triangles[vertices].ravel())
+            if bulk:
+                sample_tracked_corners(source, result, tracker, corner_triangles,
+                                       points.reshape(-1, 3), uv, use_normals,
+                                       corner_colors, mirror_source)
+                return
+        custom_normals = [None] * len(result.loops) if use_normals else None
         for face in result.polygons:
             center = face.center
+            if transfer == "TEXTURES":
+                # Each result face has one material and one continuous UV patch.
+                # Use its center to choose a source patch before sampling corners.
+                anchor, weights = locate(center, center, 0)
+                adjusted = False
+                face.material_index = source.polygons[anchor.polygon_index].material_index
+                if not uv:
+                    continue
+                p, q, r = (source.vertices[i].co for i in anchor.vertices)
+                ab, ac = q - p, r - p
+                normal = ab.cross(ac)
+                normal /= max(normal.length_squared, 1e-30)
+                charts = []
+                for layer, _ in uv:
+                    a, b, c = (layer.uv[i].vector.copy() for i in anchor.loops)
+                    charts.append((a, b - a, c - a, a * weights[0] + b * weights[1] + c * weights[2]))
             for j in face.loop_indices:
                 co = result.vertices[result.loops[j].vertex_index].co
                 triangle, weights = locate(co, co.lerp(center, 0.0001), result.loops[j].vertex_index, j)
-                for a, b in uv:
-                    b.uv[j].vector = sum(
+                if transfer == "TEXTURES":
+                    delta = (to_source @ co if to_source is not None else co) - p
+                    s, t = delta.cross(ac).dot(normal), ab.cross(delta).dot(normal)
+                for index, (a, b) in enumerate(uv):
+                    value = sum(
                         (a.uv[i].vector * w for i, w in zip(triangle.loops, weights)),
                         Vector((0.0, 0.0)),
                     )
+                    if transfer == "TEXTURES":
+                        origin, du, dv, middle = charts[index]
+                        expected = origin + du * s + dv * t
+                        # A jump larger than the local footprint often lands on
+                        # another island. Extend the chosen face's mapping there.
+                        if (value - expected).length > max(1e-6, .4 * (expected - middle).length):
+                            value = expected
+                            adjusted = True
+                    b.uv[j].vector = value
                 for a, b in corner_colors:
                     b.data[j].color = color_value(a, triangle.loops, weights)
                 if custom_normals:
@@ -1138,6 +1307,10 @@ def sample_surface(source, result, *, face_tree=None, has_groups=None, source_hi
                     ).normalized()
                     if mirror_source is not None and center[axis] * side < 0:
                         custom_normals[j][axis] *= -1
+            if transfer == "TEXTURES" and adjusted:
+                adjusted_faces += 1
         if custom_normals:
             result.normals_split_custom_set(custom_normals)
     result.update()
+    if transfer == "TEXTURES":
+        return adjusted_faces

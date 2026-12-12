@@ -175,7 +175,7 @@ def extend_panel_pairs(chosen, order, used, left, right, score, normal_cosine, l
     return selected[keep].tolist() + added
 
 
-def retriangulate_flat_slivers(xyz, tri, protected):
+def retriangulate_flat_slivers(xyz, tri, protected, panel_parents=None):
     """Split the neighboring triangle at a collinear midpoint, keeping marked sides."""
     from .planner import edge_keys
 
@@ -192,12 +192,13 @@ def retriangulate_flat_slivers(xyz, tri, protected):
         roundoff * np.sqrt(span2), 1e-4 * span2
     )))
     if not len(flat):
-        return tri
+        return xyz, tri, panel_parents
     keys = edge_keys(tri, np.roll(tri, -1, axis=1)).ravel()
     order = np.argsort(keys)
     sorted_keys = keys[order]
     locked = set(edge_keys(*protected.T))
     used_faces, inserted = set(), set()
+    points, extra_faces, extra_parents = [], [], []
     tri = tri.copy()
     for face in flat:
         side = longest[face]
@@ -217,21 +218,35 @@ def retriangulate_flat_slivers(xyz, tri, protected):
             continue
         diagonal = edge_keys(mid, tip)
         i = sorted_keys.searchsorted(diagonal)
-        if diagonal in inserted or (i < len(keys) and sorted_keys[i] == diagonal):
-            continue
         normal = np.cross(xyz[b] - xyz[a], xyz[tip] - xyz[a])
         n1 = np.cross(xyz[mid] - xyz[a], xyz[tip] - xyz[a])
         n2 = np.cross(xyz[b] - xyz[mid], xyz[tip] - xyz[mid])
         if min(n1 @ normal, n2 @ normal) <= 0:
             continue
-        tri[face], tri[other] = (a, mid, tip), (mid, b, tip)
+        if diagonal in inserted or (i < len(keys) and sorted_keys[i] == diagonal):
+            # The opposite vertices may already share an edge elsewhere on the
+            # shell. Route the new diagonal through a private interior vertex
+            # so that the existing edge keeps exactly its original face fan.
+            center = len(xyz) + len(points)
+            points.append((xyz[mid] + xyz[tip]) * .5)
+            tri[face], tri[other] = (a, mid, center), (mid, b, center)
+            extra_faces.extend(((tip, a, center), (b, tip, center)))
+            if panel_parents is not None:
+                extra_parents.extend((panel_parents[face], panel_parents[other]))
+        else:
+            tri[face], tri[other] = (a, mid, tip), (mid, b, tip)
+            inserted.add(diagonal)
         used_faces.update((face, other))
-        inserted.add(diagonal)
-    return tri
+    if points:
+        xyz = np.vstack((xyz, points))
+        tri = np.vstack((tri, np.asarray(extra_faces, dtype=tri.dtype)))
+        if panel_parents is not None:
+            panel_parents = np.concatenate((panel_parents, extra_parents))
+    return xyz, tri, panel_parents
 
 
 def build(proxy, target, contour_source=None, *, split_long=True, region_rows=False,
-          painted=None, panel_parents=None):
+          painted=None, panel_parents=None, preferred_diagonals=None):
     from .surface import indexed_mesh, mesh_values, SHELL_ANCHOR
 
     xyz = mesh_values(proxy.vertices, "co", np.float32, 3).astype(np.float64)
@@ -239,8 +254,9 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
     from . import marked
     from .planner import edge_keys
     protected, parents = marked.marked_edges(proxy)
-    if len(protected):
-        tri = retriangulate_flat_slivers(xyz, tri, protected)
+    if len(protected) or region_rows:
+        xyz, tri, panel_parents = retriangulate_flat_slivers(xyz, tri, protected, panel_parents)
+    before_spacing = len(tri)
     if contour_source is not None and split_long and not len(protected):
         xyz, tri = space_long_triangles(xyz, tri)
     tail = np.roll(tri, -1, axis=1)
@@ -291,11 +307,47 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
             fine_faces += 3 * (len(panel_triangles) - used.sum()) + 4 * len(panel_quads)
     limit = max(0, round((fine_faces - target) / 2))
     chosen = []
+    if preferred_diagonals is not None:
+        # Pair the planned ribbon first. Spend remaining pairs on transverse
+        # spokes whose removal brings a rim vertex closer to regular valence.
+        distinct, uses = np.unique(keys, return_counts=True)
+        boundary = distinct[uses == 1]
+        on_cut = np.zeros(len(xyz), bool)
+        on_cut[(boundary >> 32).astype(np.intp)] = True
+        on_cut[(boundary & 0xFFFFFFFF).astype(np.intp)] = True
+        degree = np.bincount(
+            np.r_[distinct >> 32, distinct & 0xFFFFFFFF].astype(np.intp),
+            minlength=len(xyz),
+        )
+        first = order[np.isin(edge_keys(*shared[order].T), preferred_diagonals)]
+        touches_cut = on_cut[shared].any(axis=1)
+        spokes = order[on_cut[shared[order]].sum(axis=1) == 1]
+        rim_vertex = np.where(
+            on_cut[shared[spokes, 0]], shared[spokes, 0], shared[spokes, 1]
+        )
+        spokes = spokes[np.argsort(-degree[rim_vertex], kind="stable")]
+        for i in np.r_[first, spokes]:
+            a, b = shared[i]
+            if (
+                len(chosen) < limit
+                and not used[left[i]]
+                and not used[right[i]]
+                and degree[a] > 3
+                and degree[b] > 3
+            ):
+                used[left[i]] = used[right[i]] = True
+                degree[shared[i]] -= 1
+                chosen.append(i)
     for i in order:
         if len(chosen) >= limit:
             break
         f, g = left[i], right[i]
         if not (used[f] or used[g]):
+            if preferred_diagonals is not None and touches_cut[i]:
+                ends = shared[i]
+                if np.any(on_cut[ends] & (degree[ends] <= 3)):
+                    continue
+                degree[ends] -= 1
             used[f] = used[g] = True
             chosen.append(i)
     if outlines.any() and not len(protected):
@@ -374,7 +426,7 @@ def build(proxy, target, contour_source=None, *, split_long=True, region_rows=Fa
         mid = len(xyz) + np.searchsorted(distinct, edge_keys(*protected.T))
         children = np.vstack((np.column_stack((protected[:,0],mid)),np.column_stack((mid,protected[:,1]))))
         marked.write_labels(mesh,children,np.tile(parents,2))
-    if len(tri) > len(proxy.polygons):
+    if len(tri) > before_spacing:
         mesh["b_remesh_split_long_edges"] = True
     if outlines.any():
         from .planner import edge_keys

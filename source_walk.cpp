@@ -1,4 +1,5 @@
 #include "direction_field.h"
+#include "worker_count.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -45,7 +46,7 @@ bremesh_walk_triangles(const float *xyz, const int *tris, const int *neighbors,
                        int face_count, const float *queries, int count,
                        const int *seeds, int seed_count, float *positions,
                        int *result) noexcept {
-  for (int i = 0; i < count; ++i) {
+  auto walk = [&](int i) {
     const Vec p = load(queries + 3 * i);
     double best = std::numeric_limits<double>::infinity();
     Vec best_point{};
@@ -101,6 +102,20 @@ bremesh_walk_triangles(const float *xyz, const int *tris, const int *neighbors,
     positions[3 * i + 1] = float(best_point.y);
     positions[3 * i + 2] = float(best_point.z);
     result[i] = best_face;
+    return 1;
+  };
+#ifdef _OPENMP
+  const int workers = bremesh::worker_count(count, 512);
+  if (workers > 1) {
+    int success = 1;
+#pragma omp parallel for num_threads(workers) schedule(guided, 64) reduction(&:success)
+    for (int i = 0; i < count; ++i)
+      success &= walk(i);
+    return success;
   }
+#endif
+  for (int i = 0; i < count; ++i)
+    if (!walk(i))
+      return 0;
   return 1;
 }

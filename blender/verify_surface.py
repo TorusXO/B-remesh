@@ -170,6 +170,37 @@ def verify_indexed_open_patches():
         bpy.data.meshes.remove(source)
 
 
+def verify_panel_input_cleanup():
+    import ctypes
+    from pathlib import Path
+    from feature_remesh import executable, marked, panel_curves
+    from feature_remesh.surface import indexed_mesh
+    from feature_remesh.tracking import SourceTriangles
+
+    # These two concave quads touch at the endpoints of their private
+    # diagonals. They represent two separate open sheets.
+    xyz = np.array([(0, 0, 0), (2, -1, 0), (1, 0, 0), (2, 1, 0),
+                    (2, 0, -1), (2, 0, 1)], np.float32)
+    source = indexed_mesh("Touching panel diagonals", xyz, np.array([[0, 1, 2, 3], [0, 4, 2, 5]]))
+    try:
+        library = ctypes.CDLL(str(Path(executable(bpy.context)).with_name("BRemeshField.dll")))
+        tracker = SourceTriangles(source, library)
+        marks = marked.EdgeMarks(source, np.array([0]), {})
+        points, faces, parents, signature, shells, pins = panel_curves.repair_panel_input(
+            source, tracker, library, np.array([0]), marks)
+        assert signature == Counter({(1, 1): 2}) and len(set(shells)) == 2
+        assert len(pins) == 2 and (points[pins] == xyz[0]).all()
+        assert set(parents) == set(range(4))
+        assert np.allclose(points[marks.pairs], marks.source_xyz) or np.allclose(
+            points[marks.pairs][:, ::-1], marks.source_xyz)
+        # Every emitted child lies on the same plane as its original polygon.
+        for face, parent in zip(faces, parents):
+            assert (points[face, 2 if tracker.polygons[parent] == 0 else 1] == 0).all()
+        assert len(source.vertices) == 6 and len(source.polygons) == 2
+    finally:
+        bpy.data.meshes.remove(source)
+
+
 def verify_split_import():
     import ctypes
     from pathlib import Path
@@ -206,6 +237,26 @@ def verify_branching_import():
         [(0, 0, 0), (2, 0, 0), (0, 1, 0), (0, 0, 1), (0, -1, 0), (0, 0, -1)], np.float32
     )
     tetra = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+    # Keep a dangling sheet only when its removal would lose the mark.
+    flap = np.asarray([*tetra, (0, 1, 4)], np.int32)
+    source = indexed_mesh("Marked flap", xyz[:5], flap)
+    try:
+        source.calc_loop_triangles()
+        edges = mesh_values(source.edges, "vertices", np.int32, 2)
+        for endpoints, keep_flap in [((0, 4), True), ((0, 1), False)]:
+            ids = np.flatnonzero((np.sort(edges, axis=1) == endpoints).all(axis=1))
+            marks = EdgeMarks(source, ids, {"use_edge_sharp": np.ones(len(edges), bool)})
+            points, faces, signature, *_ = _stitched_surface(
+                source, xyz[:5], flap, library, marks, 6
+            )
+            expected = Counter({(2, 0): 1})
+            if keep_flap:
+                expected[(1, 1)] = 1
+            assert signature == expected
+            assert np.array_equal(np.sort(points[marks.pairs[0]], axis=0),
+                                  np.sort(xyz[list(endpoints)], axis=0))
+    finally:
+        bpy.data.meshes.remove(source)
     # Two closed pieces sharing an indexed edge, and a closed piece meeting
     # an open two-triangle sheet along that same edge.
     for other, split, expected in [
@@ -367,6 +418,7 @@ def verify_dense_lobes(target=5000):
 
 
 verify_indexed_open_patches()
+verify_panel_input_cleanup()
 verify_split_import()
 verify_branching_import()
 verify_open_saddle()

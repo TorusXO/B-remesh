@@ -48,6 +48,12 @@ def normalized_frame(mesh, axes):
     return Matrix.Scale(256 / span, 4) @ Matrix.Translation(-Vector(center))
 
 
+class NonManifoldVertices(ValueError):
+    def __init__(self, count, faces):
+        super().__init__(f"The surface has {count:,} loose or non-manifold vertices.")
+        self.faces = faces
+
+
 def topology(mesh, *, clean=False):
     """Compare shell topology by Euler characteristic and boundary loop count."""
     bm = bmesh.new()
@@ -72,13 +78,16 @@ def topology(mesh, *, clean=False):
                 bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
             if loose or wires or short or needs_winding:
                 bm.to_mesh(mesh)
-        if not bm.faces or any(
+        if not bm.faces:
+            raise ValueError("The surface contains no faces after cleanup.")
+        invalid = [vertex for vertex in bm.verts if (
             not vertex.link_faces
             or not (vertex.is_manifold or vertex.is_boundary)
             or (vertex.is_boundary and sum(edge.is_boundary for edge in vertex.link_edges) != 2)
-            for vertex in bm.verts
-        ):
-            raise ValueError("The surface has loose geometry or non-manifold vertices.")
+        )]
+        if invalid:
+            bm.faces.index_update()
+            raise NonManifoldVertices(len(invalid), sorted({f.index for v in invalid for f in v.link_faces}))
         if any(
             not (edge.is_boundary or edge.is_contiguous) for edge in bm.edges
         ):
@@ -119,8 +128,24 @@ def topology(mesh, *, clean=False):
         bm.free()
 
 
-def edge_marks(mesh, split_normals, region_layers=()):
-    from .marked import EdgeMarks
+def region_border_mask(mesh, name):
+    attr = mesh.attributes.get(name)
+    if attr is None:
+        return None
+    regions = mesh_values(attr.data, "value", np.int32)
+    if not len(regions) or np.ptp(regions) == 0:
+        return None
+    corners = mesh_values(mesh.loops, "edge_index", np.int32)
+    labels = np.repeat(regions, mesh_values(mesh.polygons, "loop_total", np.int32))
+    lo = np.full(len(mesh.edges), np.iinfo(np.int32).max, np.int32)
+    hi = np.full(len(mesh.edges), np.iinfo(np.int32).min, np.int32)
+    np.minimum.at(lo, corners, labels)
+    np.maximum.at(hi, corners, labels)
+    return lo < hi
+
+
+def source_edge_marks(mesh, split_normals, region_layers=()):
+    """Classify the original edges before cage simplification."""
     seam = mesh_values(mesh.edges, "use_seam", np.bool_)
     sharp = mesh_values(mesh.edges, "use_edge_sharp", np.bool_)
     crease = mesh.attributes.get("crease_edge")
@@ -161,26 +186,22 @@ def edge_marks(mesh, split_normals, region_layers=()):
     # A painted border can be the only constraint on a smooth sculpt.
     explicit_marks = marked.any()
     for name in region_layers:
-        attr = mesh.attributes.get(name)
-        if attr is None:
-            continue
-        regions = mesh_values(attr.data,"value",np.int32)
-        if np.ptp(regions) == 0:
-            continue
-        corners = mesh_values(mesh.loops,"edge_index",np.int32)
-        labels = np.repeat(regions,mesh_values(mesh.polygons,"loop_total",np.int32))
-        lo = np.full(len(marked),np.iinfo(np.int32).max,np.int32)
-        hi = np.full(len(marked),np.iinfo(np.int32).min,np.int32)
-        np.minimum.at(lo,corners,labels)
-        np.maximum.at(hi,corners,labels)
-        marked |= lo < hi
+        border = region_border_mask(mesh, name)
+        if border is not None:
+            marked |= border
+    channels = {"use_seam": seam, "use_edge_sharp": sharp, "crease_edge": weights,
+                "bevel_weight_edge": bevels, GUIDE: guides}
+    return marked, channels, explicit_marks
+
+
+def edge_marks(mesh, split_normals, region_layers=()):
+    from .marked import EdgeMarks
+    marked, channels, explicit_marks = source_edge_marks(mesh, split_normals, region_layers)
     ids = np.flatnonzero(marked)
     if not len(ids):
         return None
     return EdgeMarks(
-        mesh, ids,
-        {"use_seam": seam, "use_edge_sharp": sharp, "crease_edge": weights,
-         "bevel_weight_edge": bevels, GUIDE: guides},
+        mesh, ids, channels,
         region_layers=() if explicit_marks else tuple(region_layers),
     )
 
@@ -345,7 +366,19 @@ def small_open_shell_pins(xyz, triangles, shells, boundary_vertices, budget):
     return np.unique(np.r_[triangles[ordered[first]].ravel(), triangles[coarse].ravel()])
 
 
-def _stitched_surface(mesh, xyz, triangles, library, marks, budget):
+def split_vertex_fans(library, triangles, edge_order):
+    """Reindex triangle corners in place and return the original vertex of each new fan."""
+    originals = np.empty(triangles.size, dtype=np.int32)
+    split = library.bremesh_split_fans
+    split.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    split.restype = ctypes.c_int
+    count = split(triangles.ctypes.data, triangles.size, edge_order.ctypes.data, originals.ctypes.data)
+    if count <= 0:
+        raise ValueError("Could not separate touching vertex fans.")
+    return originals[:count]
+
+
+def _stitched_surface(mesh, xyz, triangles, library, marks, budget, *, panel_map=None):
     # Importers commonly split one geometric vertex at UV or normal discontinuities.
     # Reassemble identical positions in the solver copy and keep the original
     # triangle/corner data for attribute sampling.
@@ -382,6 +415,26 @@ def _stitched_surface(mesh, xyz, triangles, library, marks, budget):
             branches, return_inverse=True, return_counts=True
         )
         flaps[rows] = multiplicity[inverse.reshape(-1)] == 1
+        if marks is not None and len(marks.pairs):
+            # Keep the flap if it is the only source of a marked edge. A mark
+            # on the supporting edge also needs its original indexed parent
+            # when the adjacent sheets use different source vertex IDs.
+            rows = np.flatnonzero(flaps)
+            source = triangles[source_ids[rows]]
+            sides = planner.edge_keys(source, np.roll(source, -1, axis=1))
+            required = planner.edge_keys(*marks.pairs.T)
+            matched = np.isin(sides, required)
+            if np.any(matched):
+                # Test only marked candidates to avoid keeping flaps whose
+                # marks already survive on the two supporting triangles.
+                candidates = np.unique(sides[matched])
+                supported = np.zeros(len(candidates), bool)
+                for start in range(0, len(faces), 131072):
+                    chunk = slice(start, start + 131072)
+                    remaining = triangles[source_ids[chunk][~flaps[chunk]]]
+                    keys_on_surface = planner.edge_keys(remaining, np.roll(remaining, -1, axis=1))
+                    supported |= np.isin(candidates, keys_on_surface)
+                flaps[rows[np.isin(sides, candidates[~supported]).any(axis=1)]] = False
     if np.any(flaps):
         faces = faces[~flaps]
         source_ids = source_ids[~flaps]
@@ -402,16 +455,7 @@ def _stitched_surface(mesh, xyz, triangles, library, marks, budget):
     if child_keys is not None:
         _, ids, _ = edge_table(compact)
     order = np.argsort(ids.ravel(), kind="stable").astype(np.int32)
-    active = np.empty(compact.size, dtype=np.int32)
-    split = library.bremesh_split_fans
-    split.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-    split.restype = ctypes.c_int
-    count = split(
-        compact.ctypes.data, compact.size, order.ctypes.data, active.ctypes.data
-    )
-    if count <= 0:
-        raise ValueError("Could not separate touching vertex fans.")
-    active = active[:count]
+    active = split_vertex_fans(library, compact, order)
     if marks is not None:
         marks.stitch(
             triangles,
@@ -447,6 +491,11 @@ def _stitched_surface(mesh, xyz, triangles, library, marks, budget):
         np.maximum.at(face_shells, polygon, source_labels)
         if budget and np.any(counts == 1):
             pins = small_open_shell_pins(working_points, compact, shells, edges[counts == 1, 0], budget)
+    if panel_map is not None:
+        keep = np.zeros(len(points), bool)
+        keep[mapping[panel_map["anchors"]]] = True
+        panel_map["anchors"] = np.flatnonzero(keep[active])
+        panel_map["parents"] = source_ids.astype(np.int32)
     print(
         f"B-remesh stitched {len(xyz) - original_point_count:,} duplicate vertices, "
         f"removed {len(triangles) - retained_count:,} redundant or dangling triangles. Shells: {signature}",
@@ -521,6 +570,50 @@ def manifold_proxy(xyz, indices, budget, marks=None, mirror_check=None, pins=(),
 
 def multiple_handles(signature):
     return any(2 - euler - borders >= 4 for euler, borders in signature)
+
+
+def coarsened_grid_proxy(mesh, target, library):
+    """Recover up to two quad subdivision levels before the final edge collapses."""
+    coarsen = getattr(library, "bremesh_coarsen_quads", None)
+    if coarsen is None or np.any(mesh_values(mesh.polygons, "loop_total", np.int32) != 4):
+        return None
+    signature, _, face_shells = indexed_topology(mesh, library, source=True)
+    if multiple_handles(signature):
+        return None
+    if face_shells is not None:
+        _, sizes = np.unique(face_shells, return_counts=True)
+        if sizes.min() * float(target) < 64 * len(face_shells):
+            return None
+    coarsen.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    coarsen.restype = ctypes.c_int
+    grid = mesh
+    try:
+        for _ in range(2):
+            faces = len(grid.polygons)
+            if faces % 4 or faces < target:
+                break
+            xyz = mesh_values(grid.vertices, "co", np.float32, 3)
+            corners = mesh_values(grid.loops, "vertex_index", np.int32)
+            edges = mesh_values(grid.loops, "edge_index", np.int32)
+            quads = np.empty((faces // 4, 4), dtype=np.int32)
+            if not coarsen(xyz.ctypes.data, len(xyz), corners.ctypes.data, edges.ctypes.data,
+                           len(grid.edges), faces, quads.ctypes.data):
+                break
+            vertices, compact = np.unique(quads, return_inverse=True)
+            coarse = indexed_mesh("Coarsened quad grid", xyz[vertices], compact.reshape(-1, 4))
+            if grid != mesh:
+                bpy.data.meshes.remove(grid)
+            grid = coarse
+        if grid == mesh:
+            return None
+        grid.calc_loop_triangles()
+        triangles = mesh_values(grid.loop_triangles, "vertices", np.uint32, 3)
+        xyz = mesh_values(grid.vertices, "co", np.float32, 3)
+        return xyz, triangles, signature, face_shells
+    finally:
+        if grid != mesh:
+            bpy.data.meshes.remove(grid)
 
 
 def simplify_triangles(library, indices, xyz, budget, error):
@@ -741,15 +834,21 @@ def source_sampler(tree, face_shells, matches, spacing):
     return hit
 
 
+class FoldedQuads(ValueError):
+    def __init__(self, faces):
+        self.faces = faces
+        super().__init__(f"The field layout retains {len(faces)} folded quads.")
+
+
 def repair_geometry(mesh, source, source_hit):
     quads = mesh_values(mesh.loops, "vertex_index", np.int32).reshape(-1, 4)
-    def folded_count():
+    def folded_faces():
         corners = mesh_values(mesh.vertices, "co", np.float32, 3)[quads]
         edges = np.roll(corners, -1, axis=1) - corners
         turns = np.cross(np.roll(edges, 1, axis=1), edges)
-        return np.count_nonzero(((turns * turns.sum(axis=1, keepdims=True)).sum(axis=2) <= 0).any(axis=1))
+        return np.flatnonzero(((turns * turns.sum(axis=1, keepdims=True)).sum(axis=2) <= 0).any(axis=1))
 
-    if not folded_count():
+    if not len(folded_faces()):
         return False
     edge_uses = np.bincount(mesh_values(mesh.loops, "edge_index", np.int32), minlength=len(mesh.edges))
     protected = (edge_uses != 2) | mesh_values(mesh.edges, "use_seam", np.bool_)
@@ -762,9 +861,9 @@ def repair_geometry(mesh, source, source_hit):
     pinned = mesh_values(mesh.edges, "vertices", np.int32, 2)[protected].ravel()
     relax_surface(mesh, source, repair_only=True, project_hit=source_hit,
                   pinned_vertices=pinned, keep_regions=False)
-    count = folded_count()
-    if count:
-        raise ValueError(f"The field layout retains {count} folded quads.")
+    folded = folded_faces()
+    if len(folded):
+        raise FoldedQuads(folded)
     return True
 
 
@@ -921,21 +1020,20 @@ def remesh_surface(context, owner, mesh, options, target, engine, *, soft_face_s
     if getattr(options,"plan_rows",True) and options.adapt_count and unconstrained:
         run_contours = local_grid_allowed and contour_requested(mesh,options,target)
         if run_contours:
-            cage_scale = 1.0
-            for attempt in range(2):
+            if use_detail and not (soft_face_sets or features) and len(mesh.polygons) >= 2 * target:
+                library = ctypes.CDLL(str(Path(engine).with_name("BRemeshField.dll")))
                 try:
-                    return _remesh_surface(*args, True, refine=True, patches=True,
-                                           contours=True, cage_scale=cage_scale)
-                except (planner.CageFitError, planner.CageDensityError) as exc:
-                    if attempt == 0:
-                        cage_scale = min(2.5, exc.factor) if isinstance(exc, planner.CageDensityError) else 1.5
-                        progress.report(0.15, "Refining the contour cage")
-                        print(f"B-remesh refining contour cage: {exc}", flush=True)
-                    else:
-                        print(f"B-remesh contour layout declined: {exc}", flush=True)
+                    grid = coarsened_grid_proxy(mesh, target, library)
+                    if grid is not None:
+                        result = solve_contour_cage(args, grid)
+                        if result is not None:
+                            return result
+                        del grid
                 except (ValueError, RuntimeError) as exc:
-                    print(f"B-remesh contour layout declined: {exc}", flush=True)
-                    break
+                    print(f"B-remesh grid coarsening declined: {exc}", flush=True)
+            result = solve_contour_cage(args)
+            if result is not None:
+                return result
         if (use_detail or explicit) and (not options.vertex_color or np.ptp(guided.paint_pitch(mesh, options)) < 1e-6):
             try:
                 return _remesh_surface(*args, use_detail, refine=True, patches=True)
@@ -947,8 +1045,27 @@ def remesh_surface(context, owner, mesh, options, target, engine, *, soft_face_s
         return _remesh_surface(*args, use_detail, refine=False)
 
 
+def solve_contour_cage(args, grid=None):
+    cage_scale = 1.0
+    for attempt in range(2):
+        try:
+            return _remesh_surface(*args, True, refine=True, patches=True,
+                                   contours=True, cage_scale=cage_scale, coarse_grid=grid)
+        except (planner.CageFitError, planner.CageDensityError) as exc:
+            if attempt == 0:
+                cage_scale = min(2.5, exc.factor) if isinstance(exc, planner.CageDensityError) else 1.5
+                progress.report(0.15, "Refining the contour cage")
+                print(f"B-remesh refining contour cage: {exc}", flush=True)
+            else:
+                print(f"B-remesh contour layout declined: {exc}", flush=True)
+        except (ValueError, RuntimeError) as exc:
+            print(f"B-remesh contour layout declined: {exc}", flush=True)
+            break
+    return None
+
+
 def _remesh_surface(context, owner, mesh, options, target, engine, axes, features,
-                    local_grid_allowed, soft_face_sets, use_detail, *, refine, patches=False, contours=False, mirror=False, marks=None, cage_scale=1.0):
+                    local_grid_allowed, soft_face_sets, use_detail, *, refine, patches=False, contours=False, mirror=False, marks=None, cage_scale=1.0, coarse_grid=None):
     frame = normalized_frame(mesh, axes)
     progress.report(0.1, "Preparing surface for field-aligned remeshing")
     grid_target, grid_levels = target, 0
@@ -976,11 +1093,15 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
         from functools import partial
         mirror_check = partial(symmetry.source_half_topology, axis=axes[0], side=planning_side,
                                tolerance=1e-5 / frame[0][0], library=library)
-    proxy, source_topology, face_shells, mirror_reference = (
-        simplify(mesh, budget, library, complex_budget=round(target / 2.2) if local_grid_allowed and not patches else None,
-                 preserve_connectivity=use_detail, marks=marks, mirror_check=mirror_check)
-        if reduced else (mesh.copy(), None, None, None)
-    )
+    if coarse_grid is not None:
+        xyz, triangles, source_topology, face_shells = coarse_grid
+        proxy, mirror_reference = manifold_proxy(xyz, triangles, budget)
+    elif reduced:
+        proxy, source_topology, face_shells, mirror_reference = simplify(
+            mesh, budget, library, complex_budget=round(target / 2.2) if local_grid_allowed and not patches else None,
+            preserve_connectivity=use_detail, marks=marks, mirror_check=mirror_check)
+    else:
+        proxy, source_topology, face_shells, mirror_reference = mesh.copy(), None, None, None
     if reduced and local_grid_allowed and not patches and multiple_handles(source_topology):
         # Preserve thin handles at the working resolution. Subdividing a
         # coarser grid can put new rows on the opposite wall of a small hole.
@@ -994,11 +1115,16 @@ def _remesh_surface(context, owner, mesh, options, target, engine, axes, feature
     best_matches = None
     try:
         for group in owner.vertex_groups:
-            work.vertex_groups.new(name=group.name)
+            if group.name not in work.vertex_groups:
+                work.vertex_groups.new(name=group.name)
         if marks is not None:
             marks.check_proxy(proxy)
-            if len(proxy.polygons)>max(target+1,target*1.025):
-                raise ValueError("The fixed marked network leaves too many triangles for this quad count. Increase Quad Count or mark fewer edges.")
+            if len(proxy.polygons) > max(target + 1, target * 1.025):
+                hint = " In F9 choose Explicit Marks Only." if soft_face_sets and not options.materials else ""
+                raise ValueError(
+                    f"The fixed marked network leaves {len(proxy.polygons):,} cage triangles "
+                    f"for a target of {target:,} quads. Use Select Crowded Constraints in Edge Flow.{hint}"
+                )
             if marks.region_layers and not axes and face_shells is None:
                 from .marked import space_region_triangles
                 space_region_triangles(proxy)

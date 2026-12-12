@@ -76,14 +76,18 @@ def space_region_triangles(mesh):
 
 
 def separate_diagonals(mesh, xyz, triangles, shells):
+    return separate_diagonals_with_parents(mesh, xyz, triangles, shells)[:3]
+
+
+def separate_diagonals_with_parents(mesh, xyz, triangles, shells):
     """Keep tessellation diagonals private when adjacent polygons use the same endpoints."""
     if len(mesh.polygons) == len(triangles):
-        return xyz, triangles, shells
+        return xyz, triangles, shells, None
     keys = planner.edge_keys(triangles, np.roll(triangles, -1, axis=1))
     unique, count = np.unique(keys, return_counts=True)
     bad = np.flatnonzero(np.isin(keys.ravel(), unique[count > 2]))
     if not len(bad):
-        return xyz, triangles, shells
+        return xyz, triangles, shells, None
     face = values(mesh.loop_triangles, "polygon_index", np.int32)
     loops = values(mesh.loop_triangles, "loops", np.int32, 3)
     sizes = values(mesh.polygons, "loop_total", np.int32)
@@ -92,7 +96,7 @@ def separate_diagonals(mesh, xyz, triangles, shells):
     internal = (step != 1) & (step != sizes[face[f]] - 1)
     f, k = f[internal], k[internal]
     if not len(f):
-        return xyz, triangles, shells
+        return xyz, triangles, shells, None
     # Ownership includes the polygon; unrelated triangles may have the same
     # geometric midpoint but must not share that new vertex.
     _, first, inv = np.unique(
@@ -109,7 +113,9 @@ def separate_diagonals(mesh, xyz, triangles, shells):
     centers = xyz[triangles[split_faces]].mean(axis=1)
     mid_index = dict(zip(zip(f, k), len(xyz) + inv.ravel()))
     replacements = []
+    parents = []
     for i, fi in enumerate(split_faces):
+        start = len(replacements)
         center = len(xyz) + len(mids) + i
         for j in range(3):
             a, b = triangles[fi, j], triangles[fi, (j + 1) % 3]
@@ -118,6 +124,7 @@ def separate_diagonals(mesh, xyz, triangles, shells):
                 replacements.append((a, b, center))
             else:
                 replacements.extend(((a, mid, center), (mid, b, center)))
+        parents.extend([fi] * (len(replacements) - start))
     keep = np.ones(len(triangles), bool)
     keep[split_faces] = False
     if shells is not None:
@@ -128,6 +135,7 @@ def separate_diagonals(mesh, xyz, triangles, shells):
         np.vstack((xyz, mids, centers)),
         np.vstack((triangles[keep], replacements)).astype(np.uint32),
         shells,
+        np.r_[np.flatnonzero(keep), parents].astype(np.int32),
     )
 
 

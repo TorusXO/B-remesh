@@ -27,6 +27,10 @@ cmake --build build
 
 The [engine notes](README.txt) cover remeshing modes and benchmarks. The [packaging script](packaging/build.ps1) produces the installer and Blender ZIP from an existing Windows Release build.
 
+With OpenMP available, large source-projection batches and the guided solver use up to eight CPU threads by default. Set the `BREMESH_THREADS` environment variable before launching Blender or the engine to change the limit. Use `BREMESH_THREADS=1` for a serial run of these stages. Small jobs use fewer threads, and builds without OpenMP run these stages serially.
+
+For dense, unconstrained quad meshes using contour-guided rows, B-remesh can reverse up to two levels of quad subdivision before Blender decimates the working mesh. It checks the grid connectivity and the positions of the discarded samples at each level. A failed grid or layout check sends the mesh through the full-resolution path. Final fitting and attribute transfer use the original surface.
+
 
 ## Licensing
 

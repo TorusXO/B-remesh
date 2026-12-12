@@ -1,5 +1,6 @@
 #include "optimizer.hpp"
 #include "parametrizer.hpp"
+#include "worker_count.h"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -90,6 +91,9 @@ void solve() {
     read(input, header, 6);
     const int nv = header[0], nf = header[1], target = header[2];
     if (nv < 3 || nf < 1 || target < 1) throw std::runtime_error("Invalid solver dimensions");
+#ifdef _OPENMP
+    omp_set_num_threads(bremesh::worker_count(nv, 2048));
+#endif
     Parametrizer field;
     field.V.resize(3, nv);
     field.F.resize(3, nf);
@@ -102,6 +106,11 @@ void solve() {
     field.hierarchy.rng_seed = header[4];
     field.NormalizeMesh();
     field.Initialize(target);
+#ifdef _OPENMP
+    // Non-manifold adjacency can be asymmetric, so graph colors may conflict.
+    if (field.nonManifold.any())
+        omp_set_num_threads(1);
+#endif
     auto& h = field.hierarchy;
     const auto& V = h.mV[0];
     const int samples = V.cols();

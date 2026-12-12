@@ -64,6 +64,42 @@ Blender integration
 In Blender, select a mesh in Object or Sculpt Mode and open the 3D View sidebar (N).
 The B-remesh tab opens with << REMESH IT >> and Quad Count (5000 by
 default), followed by Quad Size Settings, Edge Loops Control and Misc.
+In Object Mode, Retopology Transfer uses the original of a separate remesh
+result or the source mesh retained by Replace Input Mesh. For an existing
+retopology, select the aligned source first and Shift-select the result.
+Separate B-remesh results can be moved aside and still use their original.
+
+Reapply Textures projects source UV maps and material assignments and reuses
+the original shaders and images. Transfer Weights interpolates rest-pose
+weights by vertex group name and preserves groups unique to the result.
+B-remesh results inherit the source object's armature modifier.
+
+Bake to New UV Layout unwraps the result and projects five maps from source
+materials with a Principled BSDF connected to Material Output. It assigns
+the baked material and packs base color, roughness, metallic, alpha and
+tangent-space normals into the blend file when saved. Map Size controls
+resolution. Projection Distance controls how far the rays reach. Reduce it
+for thin overlapping panels or increase it where the surfaces are farther
+apart. Repeating the bake reuses the result's bake UV layer.
+
+In Edge Flow, Select Crowded Constraints enters Edit Mode and selects visible
+faces where marked edges or region borders concentrate in a small surface area.
+The status message gives the types of edges touching the selection. Use F9 to
+change the densest percentage or restrict it to explicit marks or face-set
+borders. Select Dense Geometry instead ranks input triangles per unit of local
+surface area. Both measurements use the active mesh before cage simplification.
+
+Select Seam Issues highlights open boundaries, branching edges and pinched
+vertices. Review the selection in Edit Mode before using Repair Selected Seam.
+Exclude intentional openings. The tool can split touching vertex fans and
+fill small selected holes. Leave Trim Extra Faces off to avoid removing faces.
+
+For dense painted meshes, enable Face Set Loops and then Fast Panel Cage.
+This can change the quad layout. The solver still fits the result to the
+original surface. Repeat runs in the same Blender session can reuse a
+decimated cage when the geometry, budget and constraints match. Large
+tracked meshes transfer UVs, normals, masks and colors in batches.
+
 The sidebar shows the active solver stage and spacing iterations during a direct
 remesh. Press Esc to cancel before the result is applied.
 Use << REMESH IT >> for a direct run. Face target 0 in Blender uses half

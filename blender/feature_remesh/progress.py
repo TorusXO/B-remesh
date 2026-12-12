@@ -2,6 +2,7 @@
 
 receiver = None
 world_basis = None
+cage_cache = None
 
 
 def report(fraction, label):
